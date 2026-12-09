@@ -66,7 +66,7 @@ Toks Lex(const std::wstring& l) {
             else if (i < n && l[i] == L'&' && (i + 1 >= n || !(iswalnum(l[i + 1]) || l[i + 1] == L'"' || l[i + 1] == L'('))) i++;
             t.push_back({ T_NUM, L"", v }); continue;
         }
-        if (iswalpha(c) || c == L'_' || c == L'[') {
+        if (iswalpha(c) || c == L'_' || c == L'[' || c > 127) {
             size_t s = i;
             if (c == L'[') { while (i < n && l[i] != L']') i++; std::wstring w = l.substr(s + 1, i - s - 1); if (i < n) i++; t.push_back({ T_ID, w }); continue; }
             while (i < n && (iswalnum(l[i]) || l[i] == L'_' || l[i] > 127)) i++;
@@ -1149,6 +1149,47 @@ void Deobfuscate(const Document& doc, const std::vector<int>& allModules, Deobf&
         if (!dup) keep.push_back(s);
     }
     out.strings.swap(keep);
+
+    // substitution-cipher functions: Function F(s) looks each character up in one alphabet (InStr) and takes the
+    // character at the same place in a second alphabet (Mid). Every F("literal") call is decoded here.
+    for (auto& fp : pj.procs) {
+        if (_wcsicmp(fp.kind.c_str(), L"Function") || fp.params.size() != 1) continue;
+        std::vector<std::pair<std::wstring, std::wstring>> lits;               // variable, alphabet
+        bool usesInStr = false, usesMid = false;
+        std::wstring searchVar;
+        for (auto& st : fp.body) {
+            if (st.k == K_ASSIGN && st.eq + 2 == st.t.size() && st.t[st.eq + 1].t == T_STR && st.t[st.eq + 1].s.size() >= 20 && st.eq >= 1)
+                lits.push_back({ Lo(st.t[st.eq - 1].s), st.t[st.eq + 1].s });
+            for (size_t i = 0; i + 2 < st.t.size(); i++) {
+                if (Is(st.t, i, L"InStr") && Op(st.t, i + 1, L"(")) { usesInStr = true; if (st.t[i + 2].t == T_ID && searchVar.empty()) searchVar = Lo(st.t[i + 2].s); }
+                if (Is(st.t, i, L"Mid") && Op(st.t, i + 1, L"(")) usesMid = true;
+            }
+        }
+        if (!usesInStr || !usesMid || lits.size() != 2 || lits[0].second.size() != lits[1].second.size()) continue;
+        std::wstring from = lits[0].second, to = lits[1].second;
+        if (searchVar == lits[1].first) std::swap(from, to);
+        else if (searchVar != lits[0].first) continue;
+        std::set<std::wstring> seen;
+        auto scan = [&](const Stmt& st, const std::wstring& where) {
+            for (size_t i = 0; i + 3 < st.t.size(); i++) {
+                if (!(Is(st.t, i, fp.name.c_str()) && Op(st.t, i + 1, L"(") && st.t[i + 2].t == T_STR && Op(st.t, i + 3, L")"))) continue;
+                if (i && Op(st.t, i - 1, L".")) continue;
+                std::wstring dec;
+                for (wchar_t c : st.t[i + 2].s) { size_t q = from.find(c); dec += q == std::wstring::npos ? c : to[q]; }
+                if (dec.empty() || !seen.insert(dec).second) continue;
+                DecodedChain ch;
+                ch.module = fp.module; ch.line = (int)st.line + 1; ch.proc = where; ch.pieces = 1;
+                ch.sink = L"string";
+                for (size_t k = i; k-- > 1;) if (st.t[k].t == T_ID && Op(st.t, k - 1, L".")) { ch.sink = st.t[k].s; break; }
+                ch.layers.push_back({ L"Value of the expression (scrambled)", st.t[i + 2].s });
+                ch.layers.push_back({ L"Substitution cipher decoded (function " + fp.name + L" swaps each character for the one at the same place in a second alphabet)", dec });
+                Peel(ch);
+                out.chains.push_back(ch);
+            }
+        };
+        for (auto& pr : pj.procs) if (&pr != &fp) for (auto& st : pr.body) scan(st, pr.name);
+        for (auto& ml : pj.moduleLevel) for (auto& st : ml.second) scan(st, L"");
+    }
 
     // names: random-looking identifiers, readable replacements when most of the project is scrambled
     struct Name { std::wstring orig; int order; int kind; };      // kind: 0 Sub, 1 Function, 2 builder, 3 param, 4 var, 5 unset

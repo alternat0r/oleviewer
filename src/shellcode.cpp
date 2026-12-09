@@ -652,6 +652,25 @@ bool EqnFind(const uint8_t* p, size_t n, EqnExploit& e) {
     return false;
 }
 
+bool ShellFindEntry(const uint8_t* p, size_t n, EqnExploit& e) {
+    e = EqnExploit();
+    if (n < 64) return false;
+    size_t lim = std::min<size_t>(n, 0x400);
+    long best = 0; size_t bestAt = 0;
+    for (size_t i = 0; i < lim; i++) {
+        ShellRun tmp;
+        Emu em(p, n, tmp);
+        em.Run(kBase + (uint32_t)i, 20000);
+        long score = (long)em.lines.size() + (long)tmp.jumps * 2 + (long)tmp.layers * 50 + (tmp.decrypted ? 100 : 0);
+        bool tell = tmp.jumps >= 3 || tmp.decrypted || tmp.layers;
+        if (tell && em.lines.size() >= 20 && score > best) { best = score; bestAt = i; }
+    }
+    if (!best) return false;
+    e.found = true; e.mtef = 0; e.font = 0; e.name = bestAt; e.nameLen = n - bestAt;
+    e.cve = L"x86 code";
+    return true;
+}
+
 void EqnEmulate(const uint8_t* p, size_t n, const EqnExploit& e, ShellRun& out) {
     out = ShellRun();
     if (!e.found || e.name >= n) return;
@@ -714,7 +733,8 @@ void EqnEmulate(const uint8_t* p, size_t n, const EqnExploit& e, ShellRun& out) 
 
     // listing
     std::wstring& L = out.listing;
-    L += L"; Exploit code hidden in the font name of an Equation Editor FONT record (" + e.cve + L").\r\n";
+    if (e.font) L += L"; Exploit code hidden in the font name of an Equation Editor FONT record (" + e.cve + L").\r\n";
+    else L += L"; x86 code found inside the object's data (execution starts at offset " + Hex((uint32_t)e.name, 4) + L"; the data is not a valid Equation stream).\r\n";
     L += L"; Followed in OleViewer's own x86 emulator: nothing was run, Windows calls were only recorded.\r\n";
     L += L"; Offsets are from the start of the object's data. Each instruction is shown once, in the order it first ran;\r\n";
     L += L"; plain jumps are hidden (" + std::to_wstring(out.jumps) + L" followed).\r\n\r\n";

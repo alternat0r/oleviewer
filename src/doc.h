@@ -84,7 +84,7 @@ private:
     void AddVba(int vbaStorage, const class Cfb& cfb, uint32_t vbaId);
     void Probe(int node, int depth);
     void AddWorkbook(int node);
-    void AddExploit(int node);         // Equation Native data: FONT overflow + emulated exploit code
+    void AddExploit(int node, bool scanCode = false);         // Equation Native data: FONT overflow + emulated exploit code
     int AddNative(int object, int depth);    // OLE1 native data of an RTF object; returns its item or -1        // BIFF8 Workbook stream: decryption, Excel 4.0 macro sheets   // look inside a stream for nested containers / payloads
     int ContainerOf(int node) const;   // nearest ancestor that holds the bytes 'node' lives in
     bool Rebuild(int container, const Bytes& base, int child, const Bytes& childBytes, Bytes& out, std::wstring& err) const;

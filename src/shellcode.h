@@ -35,6 +35,9 @@ struct ShellRun {
 };
 // Runs the exploit code found in an Equation Native buffer.
 void EqnEmulate(const uint8_t* p, size_t n, const EqnExploit& e, ShellRun& out);
+// Looks for x86 code in a blob that is not a valid Equation stream: tries every start offset near the
+// beginning in the emulator and keeps the one that runs longest through junk jumps / decryption loops.
+bool ShellFindEntry(const uint8_t* p, size_t n, EqnExploit& e);
 // An exploit found in a document: the item holding the Equation Native data and what the code does.
 struct ExploitInfo {
     int node = -1, asmNode = -1, decryptedNode = -1;

@@ -9,6 +9,7 @@
 #include "zip.h"
 #include "cfb.h"
 #include <set>
+#include <map>
 #include <functional>
 #include <algorithm>
 #include <cwctype>
@@ -344,6 +345,9 @@ void Analyze(const Document& doc, Analysis& a) {
     }
 
     // ---- VBA: procedures, calls, keywords
+    std::map<std::wstring, std::wstring> declAlias;          // declared (renamed) name -> real API name
+    std::vector<std::wstring> renamed;
+    std::wstring renamedMod;
     struct Body { int proc; std::vector<std::wstring> ids, strs; std::vector<int> lines; };
     std::vector<Body> bodies;
     for (int m : a.modules) {
@@ -384,6 +388,12 @@ void Analyze(const Document& doc, Analysis& a) {
                 std::wstring fn = k + 2 < ids.size() ? ids[k + 2] : L"?";
                 if (k + 1 < ids.size() && (IEq(ids[k + 1], L"PtrSafe")) && k + 3 < ids.size()) fn = ids[k + 3];
                 AddFinding(a, SEV_MEDIUM, L"Win32 API", L"Declares Windows API: " + fn, L"API function imported into VBA", mname + L" line " + std::to_wstring(L.line));
+                for (size_t q = k; q < ids.size(); q++)                   // Declare Function Harmless Lib "kernel32" Alias "CreateRemoteThread"
+                    if (IEq(ids[q], L"Alias") && strs.size() >= 2 && strs[1].size() > 2 && strs[1][0] != L'#') {
+                        declAlias[Lower(fn)] = strs[1];
+                        if (!IEq(fn, strs[1].c_str()) && std::find(renamed.begin(), renamed.end(), fn + L" = " + strs[1]) == renamed.end()) { renamed.push_back(fn + L" = " + strs[1]); renamedMod = mname; }
+                        break;
+                    }
             }
         }
         if (cur >= 0) a.procs[cur].endLine = 0;
@@ -399,7 +409,9 @@ void Analyze(const Document& doc, Analysis& a) {
         std::vector<uint8_t> hit(sizeof(kKw) / sizeof(kKw[0]), 0);
         for (size_t t = 0; t < b.ids.size() + b.strs.size(); t++) {
             bool isStr = t >= b.ids.size();
-            const std::wstring& tok = isStr ? b.strs[t - b.ids.size()] : b.ids[t];
+            std::wstring tokBuf = isStr ? b.strs[t - b.ids.size()] : b.ids[t];
+            if (!isStr) { auto al = declAlias.find(Lower(tokBuf)); if (al != declAlias.end()) tokBuf = al->second; }   // call through a renamed Declare
+            const std::wstring& tok = tokBuf;
             int line = t < b.lines.size() ? b.lines[t] : 0;
             if (!isStr && b.proc >= 0) {
                 for (size_t p = 0; p < a.procs.size(); p++)
@@ -425,6 +437,114 @@ void Analyze(const Document& doc, Analysis& a) {
             }
         }
         for (auto& s : b.strs) ScanText(a, s, mname, true);
+    }
+
+
+    // ---- shellcode kept as a list of numbers: Array(-4, -24, -119, ...) written into another process
+    if (!renamed.empty()) {
+        std::wstring list;
+        for (size_t i = 0; i < renamed.size() && i < 6; i++) list += (i ? L", " : L"") + renamed[i];
+        AddFinding(a, SEV_MEDIUM, L"Obfuscation", L"Windows API functions declared under harmless-looking names", L"Alias hides the real function: " + list,
+                   renamedMod);
+        bool cp = false, va = false, wp = false, rt = false;
+        for (auto& r : renamed) {
+            std::wstring l = Lower(r);
+            cp |= l.find(L"createprocess") != std::wstring::npos; va |= l.find(L"virtualalloc") != std::wstring::npos;
+            wp |= l.find(L"writeprocessmemory") != std::wstring::npos; rt |= l.find(L"createremotethread") != std::wstring::npos;
+        }
+        if (cp && va && wp && rt)
+            AddFinding(a, SEV_HIGH, L"Injection", L"Starts a new process and injects code into it (CreateProcess, VirtualAllocEx, WriteProcessMemory, CreateRemoteThread)",
+                       L"Classic process injection: the macro writes its shellcode into a fresh, suspended process and starts a thread there, so the code runs inside a trusted program", renamedMod);
+    }
+    for (int m : a.modules) {
+        const Node& mod = doc.Get(m);
+        for (const Logical& L : LogicalLines(mod.text)) {
+            size_t ap = 0;
+            while ((ap = L.text.find(L"Array(", ap)) != std::wstring::npos) {
+                size_t q = ap + 6;
+                ap = q;
+                Bytes sc;
+                bool ok = true;
+                while (q < L.text.size() && L.text[q] != L')') {
+                    while (q < L.text.size() && (L.text[q] == L' ' || L.text[q] == L',' || L.text[q] == L'\t')) q++;
+                    size_t st = q;
+                    if (q < L.text.size() && L.text[q] == L'-') q++;
+                    while (q < L.text.size() && iswdigit(L.text[q])) q++;
+                    if (q == st || (q == st + 1 && L.text[st] == L'-')) { ok = L.text[q < L.text.size() ? q : 0] == L')' && !sc.empty(); break; }
+                    int v = _wtoi(L.text.substr(st, q - st).c_str());
+                    if (v < -128 || v > 255) { ok = false; break; }
+                    sc.push_back((uint8_t)(v & 0xFF));
+                }
+                if (!ok || sc.size() < 48) continue;
+                std::wstring where = mod.name + L" line " + std::to_wstring(L.line);
+                bool cld = sc.size() > 2 && sc[0] == 0xFC && (sc[1] == 0xE8 || sc[1] == 0xEB || sc[1] == 0x60 || sc[1] == 0x48);
+                std::wstring kind = cld ? L"it starts with the classic position-independent stager prologue (cld; call)" : L"raw machine code";
+                AddFinding(a, SEV_HIGH, L"Injection", L"Shellcode stored as a list of " + std::to_wstring(sc.size()) + L" numbers in the macro",
+                           L"Negative numbers are signed bytes; " + kind + L". OleViewer read the bytes - nothing was run", where);
+                // text inside the code
+                std::vector<std::string> asc;
+                std::string cur;
+                for (size_t i = 0; i <= sc.size(); i++) {
+                    if (i < sc.size() && sc[i] >= 0x20 && sc[i] < 0x7F) cur += (char)sc[i];
+                    else { if (cur.size() >= 5) asc.push_back(cur); cur.clear(); }
+                }
+                auto W = [](const std::string& x) { return std::wstring(x.begin(), x.end()); };
+                // Windows functions found through their ror13 hash (Metasploit/Cobalt Strike block_api)
+                static const struct { uint32_t h; const wchar_t* n; } kHash[] = {
+                    { 0x0726774C, L"LoadLibraryA" }, { 0xA779563A, L"InternetOpenA" }, { 0xC69F8957, L"InternetConnectA" },
+                    { 0x3B2E55EB, L"HttpOpenRequestA" }, { 0x7B18062D, L"HttpSendRequestA" }, { 0x869E4675, L"InternetSetOptionA" },
+                    { 0xE2899612, L"InternetReadFile" }, { 0xE553A458, L"VirtualAlloc" }, { 0x56A2B5F0, L"ExitProcess" },
+                    { 0x5DE2C5AA, L"InternetErrorDlg" }, { 0x315E2145, L"GetDesktopWindow" }, { 0x60E0CEEF, L"CreateThread" },
+                    { 0x6174A599, L"connect" }, { 0xE0DF0FEA, L"WSASocketA" }, { 0x006B8029, L"WSAStartup" }, { 0xFF38E9B7, L"closesocket" } };
+                std::vector<std::wstring> apis;
+                for (size_t i = 0; i + 5 <= sc.size(); i++)
+                    if (sc[i] == 0x68) {
+                        uint32_t v = sc[i + 1] | sc[i + 2] << 8 | sc[i + 3] << 16 | (uint32_t)sc[i + 4] << 24;
+                        for (auto& h : kHash) if (h.h == v && std::find(apis.begin(), apis.end(), h.n) == apis.end()) apis.push_back(h.n);
+                    }
+                // port and TLS flag next to InternetConnectA / HttpOpenRequestA
+                int port = -1; bool tls = false, haveReq = false;
+                for (size_t i = 5; i + 7 <= sc.size(); i++) {
+                    if (sc[i] == 0x53 && sc[i + 1] == 0x50 && sc[i + 2] == 0x68 && sc[i + 3] == 0x57 && sc[i + 4] == 0x89 && sc[i + 5] == 0x9F && sc[i + 6] == 0xC6 && sc[i - 5] == 0x68)
+                        port = sc[i - 4] | sc[i - 3] << 8;
+                    if (i >= 11 && sc[i] == 0x68 && sc[i + 1] == 0xEB && sc[i + 2] == 0x55 && sc[i + 3] == 0x2E && sc[i + 4] == 0x3B && sc[i - 11] == 0x68) {
+                        uint32_t fl = sc[i - 10] | sc[i - 9] << 8 | sc[i - 8] << 16 | (uint32_t)sc[i - 7] << 24;
+                        tls = (fl & 0x00800000) != 0; haveReq = true;
+                    }
+                }
+                std::wstring host, uri, ua;
+                for (auto& t : asc) {
+                    if (t.compare(0, 11, "User-Agent:") == 0) ua = W(t.substr(11)), ua.erase(0, ua.find_first_not_of(L' '));
+                    else if (t[0] == '/' && t.size() >= 4 && t.size() <= 80 && t.find(' ') == std::string::npos && uri.empty()) uri = W(t);
+                    else if (host.empty() && t.size() >= 7 && t.size() <= 80 && t.find(' ') == std::string::npos && t.find('.') != std::string::npos &&
+                             t.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-") == std::string::npos &&
+                             t.compare(0, 4, "wini") != 0) host = W(t);
+                }
+                if (!host.empty() && (!apis.empty() || haveReq)) {
+                    std::wstring url = std::wstring(tls ? L"https://" : L"http://") + host + (port > 0 && port != (tls ? 443 : 80) ? L":" + std::to_wstring(port) : L"") + uri;
+                    std::wstring d = L"Downloads and runs the next stage from " + url;
+                    if (!ua.empty()) d += L" (User-Agent: " + ua.substr(0, 90) + L")";
+                    AddFinding(a, SEV_HIGH, L"Download", L"Shellcode is a network stager that contacts " + host + (port > 0 ? L":" + std::to_wstring(port) : L""), d, where);
+                    bool ipHost = host.find_first_not_of(L"0123456789.") == std::wstring::npos;
+                    AddIoc(a, ipHost ? L"ip" : L"domain", host, where);
+                    AddIoc(a, L"url", url, where);
+                    if (!uri.empty()) {
+                        unsigned sum = 0;
+                        for (size_t i = 1; i < uri.size(); i++) sum += uri[i];
+                        if (uri.size() == 5 && (sum & 0xFF) == 92)
+                            AddFinding(a, SEV_HIGH, L"Malware family", L"Staging address matches the Cobalt Strike / Metasploit convention (32-bit payload)",
+                                       L"The 4-letter path " + uri + L" adds up to 92 (checksum8); such a path makes the server hand out its 32-bit beacon", where);
+                        else if (uri.size() == 5 && (sum & 0xFF) == 93)
+                            AddFinding(a, SEV_HIGH, L"Malware family", L"Staging address matches the Cobalt Strike / Metasploit convention (64-bit payload)",
+                                       L"The 4-letter path " + uri + L" adds up to 93 (checksum8)", where);
+                    }
+                    std::wstring al;
+                    for (size_t i = 0; i < apis.size(); i++) al += (i ? L", " : L"") + apis[i];
+                    AddFinding(a, SEV_MEDIUM, L"Injection", L"Shellcode finds Windows functions by hash instead of by name", al, where);
+                }
+                for (auto& t : asc) ScanText(a, W(t), where, true);
+            }
+        }
     }
 
     for (auto& p : a.procs)
@@ -455,6 +575,16 @@ void Analyze(const Document& doc, Analysis& a) {
             if (ly.title.find(L"EncodedCommand") != std::wstring::npos) psEnc = true;
             scanDecoded(ly.text, loc);
             all += Lower(ly.text) + L"\n";
+        }
+        for (auto& ly : c.layers) {
+            if (ly.title.find(L"Substitution cipher") == std::wstring::npos) continue;
+            std::wstring l = Lower(ly.text);
+            if (l.compare(0, 4, L"http") == 0)
+                AddFinding(a, SEV_HIGH, L"Download", L"Hidden download address decoded: " + ly.text.substr(0, 120),
+                           L"The macro hides this URL with a character-swap cipher; OleViewer decoded it without running anything", loc);
+            else
+                AddFinding(a, SEV_MEDIUM, L"Obfuscation", L"Text hidden with a character-swap (substitution) cipher: " + ly.text.substr(0, 80),
+                           L"Decoded by reading the macro's own lookup alphabets", loc);
         }
         if (c.pieces >= 10)
             AddFinding(a, SEV_MEDIUM, L"Obfuscation", L"Command assembled from " + std::to_wstring(c.pieces) + L" small string pieces",
@@ -773,6 +903,10 @@ void Analyze(const Document& doc, Analysis& a) {
         }
         if (X.eq.hasRet) { wchar_t r[96]; swprintf(r, 96, L"; it overwrites the return address with 0x%08X%s", X.eq.ret, InEqnedt(X.eq.ret) ? L" (inside EQNEDT32.EXE)" : L""); d += r; }
         if (!X.eq.command.empty()) d += L", run by WinExec: " + X.eq.command;
+        if (!X.eq.font) {
+            swprintf(b, 256, L"Shellcode hidden in an Equation Editor object that is not a valid Equation stream (%u bytes of code)", (unsigned)X.eq.nameLen);
+            d = L"Executable x86 code starts at offset " + std::to_wstring(X.eq.name) + L" of the stream; the stream is named to look like an Ole10Native package. OleViewer followed it in an emulator - nothing was run";
+        }
         AddFinding(a, SEV_HIGH, L"Exploit", b, d, where);
         if (X.eq.winexec)
             AddFinding(a, SEV_HIGH, L"Execution", L"Overflow returns into Equation Editor's own WinExec call (0x00430C12)",

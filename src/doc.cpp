@@ -203,9 +203,10 @@ void Document::Probe(int node, int depth) {
     // NB: never hold a Node& across Add() - the vector may reallocate.
     const std::wstring nm = m_nodes[node].name;
     if (!m_nodes[node].hasData || m_nodes[node].data.size() < 8) return;
-    if (nm == L"[1]Ole10Native") {
+    if (!_wcsicmp(nm.c_str(), L"[1]Ole10Native")) {
         std::wstring label, src; Bytes pl;
-        if (ParseOle10Native(m_nodes[node].data, label, src, pl)) {
+        if (!ParseOle10Native(m_nodes[node].data, label, src, pl)) AddExploit(node, true);   // not a Package: maybe code
+        else {
             int p = Add(node, NK_PAYLOAD, label.empty() ? L"payload.bin" : label);
             m_nodes[p].hasData = true;
             m_nodes[p].info = L"Embedded file, " + std::to_wstring(pl.size()) + L" bytes, source: " + src;
@@ -676,10 +677,10 @@ int Document::AddNative(int object, int depth) {
     return nn;
 }
 
-void Document::AddExploit(int node) {
+void Document::AddExploit(int node, bool scanCode) {
     EqnExploit e;
     const Bytes& d = m_nodes[node].data;
-    if (!EqnFind(d.data(), d.size(), e)) return;
+    if (!EqnFind(d.data(), d.size(), e) && !(scanCode && ShellFindEntry(d.data(), d.size(), e))) return;
     auto x = std::make_shared<ExploitInfo>();
     x->node = node; x->eq = e;
     EqnEmulate(d.data(), d.size(), e, x->run);
@@ -692,7 +693,7 @@ void Document::AddExploit(int node) {
     }
     m_nodes[a].hasData = true;
     m_nodes[a].text = x->run.listing;
-    m_nodes[a].info = e.command.empty() ? L"x86 code hidden in an Equation Editor font name (" + e.cve + L") - followed in an emulator, nothing was run"
+    m_nodes[a].info = !e.font ? L"x86 code inside an Equation Editor object that is not a valid Equation stream - followed in an emulator, nothing was run" : e.command.empty() ? L"x86 code hidden in an Equation Editor font name (" + e.cve + L") - followed in an emulator, nothing was run"
                                         : L"Command line hidden in an Equation Editor font name (" + e.cve + L"), run through WinExec";
     x->asmNode = a;
     if (x->run.decrypted) {
