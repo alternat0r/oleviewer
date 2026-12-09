@@ -11,6 +11,12 @@ It is one small program. No installation is needed: download it and run it.
 
 - **Show everything inside a document**: every part, stream and embedded file, in a tree on the left.
 - **Read macros (VBA) with colors**, and **explain each line in plain English** on the right side, so you don't need to know VBA.
+- **Uncover hidden commands**: many harmful macros hide what they run by chopping text into hundreds of small pieces and scrambling it in several layers. OleViewer puts the pieces back together and peels off each layer (cmd tricks, PowerShell `-e`, Base64), then shows the real command and the web addresses it downloads from. It does this without running anything.
+- **Read old Excel 4.0 (XLM) macros**: these hide in spreadsheet cells, often on a hidden sheet, and start through `Auto_Open`. OleViewer finds the macro sheets, lists their formulas in the order they run, explains each one, and follows the macro from its start cell to work out what it builds with `CHAR()`, `&` and `FORMULA` and then runs with `EXEC` or `CALL`.
+- **Open encrypted Excel files**: many harmful workbooks are encrypted with Excel's built-in default password so scanners can't read them, while Excel still opens them without asking. OleViewer decrypts these too, and reports workbooks protected by a real password.
+- **Unmask RTF exploits**: harmful RTF files hide an embedded object behind junk text and decoy data that Word skips but many tools misread. OleViewer reads the object the way Word does, points out each trick, and recognizes Equation Editor exploits (CVE-2017-11882 / CVE-2018-0802). It follows the exploit code in its own small x86 emulator (nothing is run on your computer), peels off encrypted layers, and shows the web address and file the attack uses.
+- **Read dropped scripts**: JScript and VBScript files hidden inside documents are read without running them. OleViewer joins split strings, applies split/join, replace and character codes, follows COM names built from pieces, and shows the command lines that `WScript.Shell.Run`, `Exec`, `ShellExecute` and WMI start, then peels PowerShell `-EncodedCommand` layers. It also covers Equation Editor exploits whose font name is simply a command line, and hex data hidden in RTF groups that Word ignores. OleViewer also says when an Equation Editor object is really garbage (no valid equation data, high entropy) instead of implying an exploit, and reports whitespace padding and decoy text used to confuse scanners. For Word files it also catches remote template injection (an external `attachedTemplate`, `oleObject`, frame or sub-document link), even when the relationship file was rewritten with an XML namespace prefix, and shows it in the attack flow. Clicking a box in the flow diagram opens the code behind it (the URL in the relationship file, the font-name command, the decoded PowerShell, the dropped script). An RTF file hidden inside a Word, Excel or PowerPoint file is shown in red and bold in the tree and analysed like any other RTF. Word document variables (the hidden data store of `.doc` and `.docx` files) are shown as an item, and macro droppers that rebuild a file from them (numbered chunks, Base64, XOR key) are decoded statically: the dropped executable appears in the tree with its hash, and Base64 script statements in the macro are decoded too. In the tree, every item that holds a URL or suspicious code (and any RTF stored inside an Office file) is drawn in red and bold, so the important parts stand out at a glance. The start page lists tips and shortcuts, and Esc asks before exiting. Link objects that call a server when the document opens (tracking beacons, WebDAV/UNC paths, frames into the Windows diagnostics folder) are reported together as "layered remote loading", with the targets shown in the flow diagrams. The tree pane stays scrolled to the far left unless you scroll it sideways yourself. The flow diagrams have small + and - zoom buttons in the lower right corner (Ctrl+wheel still works). Long lines in the viewer wrap at the window width (View > Wrap long lines, Ctrl+L; on by default), and the tree has Expand all / Collapse all in its right-click menu. When a file opens and no item stands out in the tree, the flow diagram (macro flow if the file has macros, otherwise OLE flow) opens by itself. A toolbar under the menu switches between the code view, the OLE flow and the macro flow (the active view is highlighted).
+- **Clean up messy macros**: hide junk lines that do nothing, and replace random names like `bEFUjaiNL` with readable ones like `StrPart01`.
 - **Point out risky behavior**, like downloading files, running programs or hiding errors, and give the file a risk verdict.
 - **Draw diagrams** of how the document is built and what its macros do when the document opens.
 - **Save any part to a file**, or extract everything at once.
@@ -45,6 +51,9 @@ Useful keys:
 | `Ctrl+F`, `F3` | Find text |
 | `F8` | Jump to the next macro |
 | `Ctrl+M` | Turn line explanations on or off |
+| `Ctrl+J` | Hide or show junk lines |
+| `Ctrl+N` | Readable names on or off |
+| `Ctrl+9` | Show the decoded hidden commands |
 | `Ctrl+7` / `Ctrl+8` | Show the document diagram / the macro diagram |
 | `F2` | Edit the selected macro |
 | `F12` | Save a copy with your macro changes |
@@ -57,6 +66,8 @@ Useful keys:
 Tips:
 
 - Right-click text to copy it. Double-click a word or a quoted string to select it.
+- Click a name to highlight it everywhere. Double-click a function name to jump to where it is written.
+- The bar at the bottom shows the explanation of the line you clicked, which helps with very long lines.
 - Right-click an item in the tree to save it.
 - You can move the window by dragging any empty space, including empty parts of the tree and the text area.
 - Settings (`Ctrl+,`) are saved in `oleviewer.ini` next to the program.
@@ -67,7 +78,9 @@ Use `oleviewer.com` (or just type `oleviewer` in a terminal) for the command lin
 
 ```
 oleviewer list    <file>                    show everything inside the file
-oleviewer vba     <file> [--explain]        show all macros (with explanations)
+oleviewer vba     <file> [--explain]        show all macros, VBA and Excel 4.0 (with explanations)
+                  [--hide-junk] [--rename]  without junk lines / with readable names
+oleviewer deobfuscate <file>                show the hidden commands, decoded
 oleviewer extract <file> <path> [-o out]    save one item
 oleviewer extract-all <file> [-o folder]    save everything
 oleviewer report  <file> -o report.pdf      save a report (pdf, docx, txt or json)
@@ -81,6 +94,7 @@ Examples:
 
 ```
 oleviewer vba invoice.docm --explain
+oleviewer deobfuscate suspicious.doc
 oleviewer report invoice.docm -o invoice_report.pdf
 oleviewer extract-all invoice.docm -o invoice_parts
 ```

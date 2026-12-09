@@ -26,12 +26,15 @@ void Settings::Load() {
     if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return;   // keep defaults
     noWindowAnim = GetInt(S, L"NoWindowAnimation", noWindowAnim, ini) != 0;
     noTreeAnim   = GetInt(S, L"NoTreeAnimation", noTreeAnim, ini) != 0;
+    wrapLines    = GetInt(S, L"WrapLines", wrapLines, ini) != 0;
     autoExpand   = GetInt(S, L"AutoExpandTree", autoExpand, ini) != 0;
     dragAnywhere = GetInt(S, L"DragAnywhere", dragAnywhere, ini) != 0;
     rememberPos  = GetInt(S, L"RememberWindow", rememberPos, ini) != 0;
     fontPt       = GetInt(S, L"FontSize", fontPt, ini);
     defaultMode  = GetInt(S, L"DefaultView", defaultMode, ini);
     explainVba   = GetInt(S, L"ExplainMacros", explainVba, ini) != 0;
+    hideJunk     = GetInt(S, L"HideJunkLines", hideJunk, ini) != 0;
+    readableNames = GetInt(S, L"ReadableNames", readableNames, ini) != 0;
     if (fontPt < 6 || fontPt > 36) fontPt = 10;
     if (defaultMode < 0 || defaultMode > 5) defaultMode = 0;
     if (rememberPos) {
@@ -50,12 +53,15 @@ void Settings::Save() const {
     std::wstring ini = IniPath();
     PutInt(S, L"NoWindowAnimation", noWindowAnim, ini);
     PutInt(S, L"NoTreeAnimation", noTreeAnim, ini);
+    PutInt(S, L"WrapLines", wrapLines, ini);
     PutInt(S, L"AutoExpandTree", autoExpand, ini);
     PutInt(S, L"DragAnywhere", dragAnywhere, ini);
     PutInt(S, L"RememberWindow", rememberPos, ini);
     PutInt(S, L"FontSize", fontPt, ini);
     PutInt(S, L"DefaultView", defaultMode, ini);
     PutInt(S, L"ExplainMacros", explainVba, ini);
+    PutInt(S, L"HideJunkLines", hideJunk, ini);
+    PutInt(S, L"ReadableNames", readableNames, ini);
     if (rememberPos && w > 0 && h > 0) {
         PutInt(W, L"X", x, ini); PutInt(W, L"Y", y, ini);
         PutInt(W, L"Width", w, ini); PutInt(W, L"Height", h, ini);

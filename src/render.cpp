@@ -2,6 +2,8 @@
 #include <windows.h>
 #include "render.h"
 #include "explain.h"
+#include "deobf.h"
+#include <algorithm>
 #include <cwctype>
 #include <cstdio>
 
@@ -225,11 +227,14 @@ class TextSource : public LineSource {
     std::vector<std::wstring> m_lines;
     std::vector<uint8_t> m_state;      // lexer state at line start (XML)
     std::vector<std::wstring> m_notes; // VBA explanations (optional)
+    std::vector<uint8_t> m_junk;       // VBA: line marked as junk by the de-obfuscator
+    std::vector<size_t> m_map;         // visible line -> source line (when junk lines are hidden)
     size_t m_noteCol = 0;
     ViewHint m_mode;
     size_t m_width = 0;
+    size_t Src(size_t i) const { return m_map.empty() ? i : m_map[i]; }
 public:
-    TextSource(const std::wstring& text, ViewHint mode, bool explain = false) : m_mode(mode) {
+    TextSource(const std::wstring& text, ViewHint mode, const VbaView* v = nullptr) : m_mode(mode) {
         if (mode == VH_XML) {
             size_t nl = 0;
             for (wchar_t c : text) if (c == L'\n') nl++;
@@ -239,29 +244,54 @@ public:
             Line tmp;
             for (auto& s : m_lines) { m_state.push_back(st); tmp.text = s; tmp.spans.clear(); st = LexXml(tmp, st); }
         } else m_lines = SplitLines(text);
-        for (auto& s : m_lines) if (s.size() > m_width) m_width = s.size();
-        if (explain && mode == VH_VBA) {
-            m_notes = ExplainVbaLines(m_lines);
+        if (v && mode == VH_VBA) {
+            if (v->rename && !v->rename->empty()) for (auto& s : m_lines) s = RenameLine(s, *v->rename);
+            if (v->notes) {
+                m_junk.assign(m_lines.size(), 0);
+                for (auto& n : *v->notes) if (n.second.junk && n.first < m_lines.size()) m_junk[n.first] = 1;
+                if (v->hideJunk) {
+                    for (size_t i = 0; i < m_lines.size(); i++) if (!m_junk[i]) m_map.push_back(i);
+                    if (m_map.empty()) m_map.push_back(0);
+                }
+            }
+        }
+        for (size_t i = 0; i < Count(); i++) if (m_lines[Src(i)].size() > m_width) m_width = m_lines[Src(i)].size();
+        if (v && v->explain && mode == VH_VBA) {
+            if (v->notesOnly) {
+                m_notes.assign(m_lines.size(), L"");
+                if (v->notes) for (auto& n : *v->notes) if (n.first < m_lines.size()) m_notes[n.first] = n.second.text;
+            } else m_notes = ExplainVbaLines(m_lines, v->notes);
+            if (v->rename && !v->rename->empty()) for (auto& n : m_notes) n = RenameWords(n, *v->rename);
             m_noteCol = m_width + 2 < 64 ? m_width + 2 : 64;      // align notes in a column where possible
-            for (size_t i = 0; i < m_lines.size(); i++) {
+            for (size_t k = 0; k < Count(); k++) {
+                size_t i = Src(k);
                 if (m_notes[i].empty()) continue;
                 size_t w = (m_lines[i].size() + 2 > m_noteCol ? m_lines[i].size() + 2 : m_noteCol) + wcslen(EXPLAIN_PREFIX) + m_notes[i].size();
                 if (w > m_width) m_width = w;
             }
         }
     }
-    size_t Count() const override { return m_lines.size(); }
+    size_t Count() const override { return m_map.empty() ? m_lines.size() : m_map.size(); }
     size_t MaxWidth() const override { return m_width; }
-    void Get(size_t i, Line& l) const override {
+    size_t LineNo(size_t i) const override { return Src(i) + 1; }
+    size_t IndexOf(size_t lineNo) const override {
+        if (m_map.empty()) return lineNo ? lineNo - 1 : 0;
+        size_t k = std::lower_bound(m_map.begin(), m_map.end(), lineNo ? lineNo - 1 : 0) - m_map.begin();
+        return k < m_map.size() ? k : m_map.size() - 1;
+    }
+    std::wstring Note(size_t i) const override { size_t s = Src(i); return s < m_notes.size() ? m_notes[s] : L""; }
+    void Get(size_t vi, Line& l) const override {
+        size_t i = Src(vi);
         l.text = m_lines[i]; l.spans.clear();
         if (m_mode == VH_VBA) {
-            LexVba(l);
+            if (i < m_junk.size() && m_junk[i]) Push(l, 0, l.text.size(), C_DIM);      // junk: greyed out
+            else LexVba(l);
             if (i < m_notes.size() && !m_notes[i].empty()) {
                 size_t col = l.text.size() + 2 > m_noteCol ? l.text.size() + 2 : m_noteCol;
                 l.text.append(col - l.text.size(), L' ');
                 size_t s = l.text.size();
                 l.text += EXPLAIN_PREFIX + m_notes[i];
-                Push(l, s, l.text.size() - s, C_NOTE);
+                Push(l, s, l.text.size() - s, i < m_junk.size() && m_junk[i] ? C_DIM : C_NOTE);
             }
         }
         else if (m_mode == VH_XML) LexXml(l, (XState)m_state[i]);
@@ -269,6 +299,39 @@ public:
             size_t sp = l.text.find(L"  ");
             if (sp != std::wstring::npos && sp + 5 <= l.text.size()) { Push(l, 0, sp, C_OFFSET); Push(l, sp + 2, 1, C_DIM); Push(l, sp + 5, l.text.size() - sp - 5, C_TEXT); }
         } else Push(l, 0, l.text.size(), C_TEXT);
+    }
+};
+
+// Decoded commands: "==" headings, "--" layer titles, "'" remarks, URLs in alert color.
+class DecodedSource : public LineSource {
+    std::vector<std::wstring> m_lines;
+    size_t m_width = 0;
+public:
+    explicit DecodedSource(const std::wstring& t) : m_lines(SplitLines(t)) { for (auto& s : m_lines) if (s.size() > m_width) m_width = s.size(); }
+    size_t Count() const override { return m_lines.size(); }
+    size_t MaxWidth() const override { return m_width; }
+    void Get(size_t i, Line& l) const override {
+        l.text = m_lines[i]; l.spans.clear();
+        const std::wstring& s = l.text;
+        if (!s.compare(0, 2, L"==")) { Push(l, 0, s.size(), C_KEYWORD); return; }
+        if (!s.compare(0, 2, L"--")) { Push(l, 0, s.size(), C_TAG); return; }
+        if (!s.compare(0, 1, L"'")) { Push(l, 0, s.size(), C_COMMENT); return; }
+        std::wstring lo = s;
+        for (auto& c : lo) c = (wchar_t)towlower(c);
+        size_t p = 0;
+        for (;;) {
+            size_t a = lo.find(L"http", p);
+            if (a == std::wstring::npos || lo.compare(a, 7, L"http://") && lo.compare(a, 8, L"https://")) {
+                if (a == std::wstring::npos) break;
+                p = a + 4; continue;
+            }
+            size_t e = a;
+            while (e < s.size() && s[e] > 32 && !wcschr(L"'\"@,;()<>", s[e])) e++;
+            if (a > p) Push(l, p, a - p, C_TEXT);
+            Push(l, a, e - a, C_ALERT);
+            p = e;
+        }
+        if (p < s.size()) Push(l, p, s.size() - p, C_TEXT);
     }
 };
 
@@ -302,6 +365,20 @@ LineSource* CreateSource(const Node& n, ViewHint mode, bool explain) {
     if (mode == VH_AUTO) mode = Document::Detect(n);
     if (mode == VH_HEX) return new HexSource(n.data);
     if (mode == VH_STRINGS) return new TextSource(ExtractStrings(n.data), VH_STRINGS);
-    if (mode == VH_VBA) return new TextSource(n.kind == NK_VBA ? n.text : DecodeText(n.data), VH_VBA, explain);
+    VbaView v; v.explain = explain;
+    return CreateSource(n, mode, v);
+}
+
+LineSource* CreateSource(const Node& n, ViewHint mode, const VbaView& v) {
+    if (mode == VH_AUTO) mode = Document::Detect(n);
+    if (mode == VH_HEX) return new HexSource(n.data);
+    if (mode == VH_STRINGS) return new TextSource(ExtractStrings(n.data), VH_STRINGS);
+    if (mode == VH_VBA && n.kind == NK_XLM) {
+        VbaView x = v; x.notesOnly = true; x.rename = nullptr;
+        return new TextSource(n.text, VH_VBA, &x);
+    }
+    if (mode == VH_VBA) return new TextSource(n.kind == NK_VBA ? n.text : DecodeText(n.data), VH_VBA, &v);
     return new TextSource(DecodeText(n.data), mode);
 }
+
+LineSource* CreateDecodedSource(const std::wstring& text) { return new DecodedSource(text); }

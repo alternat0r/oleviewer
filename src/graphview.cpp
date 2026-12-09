@@ -102,6 +102,20 @@ struct GV {
     bool panning = false, moved = false;
     POINT last = {};
 };
+// "+" and "-" buttons in the lower right corner
+static void ZoomButtons(HWND h, const GV* v, RECT& plus, RECT& minus) {
+    int sz = (int)(26 * v->ppp / 1.333f + 0.5f), gap = 4, mgn = (int)(14 * v->ppp / 1.333f + 0.5f);
+    RECT rc; GetClientRect(h, &rc);
+    minus = { rc.right - mgn - sz, rc.bottom - mgn - sz, rc.right - mgn, rc.bottom - mgn };
+    plus = { minus.left, minus.top - gap - sz, minus.right, minus.top - gap };
+}
+static int ZoomButtonAt(HWND h, const GV* v, POINT p) {      // 1 = plus, -1 = minus, 0 = none
+    if (!v->g || v->g->nodes.empty()) return 0;
+    RECT a, b; ZoomButtons(h, v, a, b);
+    if (PtInRect(&a, p)) return 1;
+    if (PtInRect(&b, p)) return -1;
+    return 0;
+}
 static GV* Get(HWND h) { return (GV*)GetWindowLongPtrW(h, GWLP_USERDATA); }
 
 static void ToGraph(GV* v, int x, int y, float& gx, float& gy) {
@@ -143,11 +157,25 @@ static void Paint(HWND h, GV* v) {
         else if (v->g->nodes.empty()) head = v->g->title + (v->g->title == L"Macro flow" ? L": no VBA macros in this document." : L": nothing to show.");
         else {
             wchar_t b[160];
-            swprintf(b, 160, L"%s  \x2022  %u nodes, %u links  \x2022  %d%%   (drag = pan, Ctrl+wheel = zoom, double-click = open)",
+            swprintf(b, 160, L"%s  \x2022  %u nodes, %u links  \x2022  %d%%   (drag = pan, Ctrl+wheel = zoom, click a box = show its code)",
                      v->g->title.c_str(), (unsigned)v->g->nodes.size(), (unsigned)v->g->edges.size(), (int)(v->zoom * 100 + 0.5f));
             head = b;
         }
         g.DrawString(head.c_str(), -1, &f, PointF(8, 6), &tb);
+        if (v->g && !v->g->nodes.empty()) {
+            RECT pr, mr; ZoomButtons(h, v, pr, mr);
+            Font bf(&fam, 13.0f, FontStyleBold, UnitPoint);
+            StringFormat sf; sf.SetAlignment(StringAlignmentCenter); sf.SetLineAlignment(StringAlignmentCenter);
+            Pen border(C(0xB8C0CC), 1.0f);
+            for (int k = 0; k < 2; k++) {
+                const RECT& r = k == 0 ? pr : mr;
+                SolidBrush fill(Color(235, 255, 255, 255));
+                g.FillRectangle(&fill, (INT)r.left, (INT)r.top, (INT)(r.right - r.left), (INT)(r.bottom - r.top));
+                g.DrawRectangle(&border, (INT)r.left, (INT)r.top, (INT)(r.right - r.left - 1), (INT)(r.bottom - r.top - 1));
+                RectF rf((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
+                g.DrawString(k == 0 ? L"+" : L"\x2212", -1, &bf, rf, &sf, &tb);
+            }
+        }
     }
     BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
@@ -181,8 +209,17 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: Paint(h, v); return 0;
     case WM_SIZE: InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_GETDLGCODE: return DLGC_WANTARROWS;
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: case WM_LBUTTONDOWN:
         SetFocus(h);
+        if (int zb = ZoomButtonAt(h, v, { GET_X_LPARAM(l), GET_Y_LPARAM(l) })) {
+            RECT rc; GetClientRect(h, &rc);
+            ZoomAt(h, v, v->zoom * (zb > 0 ? 1.2f : 1 / 1.2f), rc.right / 2, rc.bottom / 2);
+            return 0;
+        }
+        if (m == WM_LBUTTONDBLCLK) {
+            if (v->hover >= 0) SendMessageW(GetParent(h), GVN_ACTIVATE, (WPARAM)v->hover, 0);
+            return 0;
+        }
         v->panning = true; v->moved = false;
         v->last = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
         SetCapture(h);
@@ -202,9 +239,16 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetCursor(LoadCursor(nullptr, v->panning ? IDC_SIZEALL : v->hover >= 0 ? IDC_HAND : IDC_ARROW));
         return 0;
     }
-    case WM_LBUTTONUP: if (v->panning) { v->panning = false; ReleaseCapture(); } return 0;
-    case WM_LBUTTONDBLCLK:
-        if (v->hover >= 0) SendMessageW(GetParent(h), GVN_ACTIVATE, (WPARAM)v->hover, 0);
+    case WM_LBUTTONUP:
+        if (v->panning) {
+            bool click = !v->moved;
+            v->panning = false; ReleaseCapture();
+            if (click && v->g) {                               // a click without dragging opens the code behind the node
+                float gx, gy; ToGraph(v, GET_X_LPARAM(l), GET_Y_LPARAM(l), gx, gy);
+                int hit = v->g->HitTest(gx, gy);
+                if (hit >= 0) SendMessageW(GetParent(h), GVN_ACTIVATE, (WPARAM)hit, 0);
+            }
+        }
         return 0;
     case WM_KEYDOWN:
         if (w == VK_RETURN && v->hover >= 0) SendMessageW(GetParent(h), GVN_ACTIVATE, (WPARAM)v->hover, 0);
@@ -216,7 +260,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_SETCURSOR:
-        if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursor(nullptr, v->hover >= 0 ? IDC_HAND : IDC_ARROW)); return TRUE; }
+        if (LOWORD(l) == HTCLIENT) { POINT cp; GetCursorPos(&cp); ScreenToClient(h, &cp); if (ZoomButtonAt(h, v, cp)) { SetCursor(LoadCursor(nullptr, IDC_HAND)); return TRUE; } SetCursor(LoadCursor(nullptr, v->hover >= 0 ? IDC_HAND : IDC_ARROW)); return TRUE; }
         break;
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(w);

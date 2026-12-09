@@ -9,10 +9,15 @@ enum GStyle {
     GS_TRIGGER, GS_PROC, GS_PROC_AUTO, GS_API_HIGH, GS_API_MED, GS_COUNT
 };
 
+#define GT_DECODED (-2)
+
 struct GNode {
     std::wstring title, sub;     // two text lines
     GStyle style = GS_PROC;
     int ref = -1;                // document node id (OLE flow) or procedure index (macro flow)
+    int tnode = -1;              // where a click goes: document node id, or GT_DECODED for the "Decoded commands" view
+    int tline = 0;               // 1-based line to select first (0 = none)
+    std::wstring tfind;          // text to find after jumping; several searches separated by '\n' (each starts after the previous match)
     int layer = 0, order = 0;
     float x = 0, y = 0, w = 0, h = 0;
 };
@@ -27,6 +32,7 @@ struct Graph {
 
     int AddNode(const std::wstring& title, const std::wstring& sub, GStyle s, int ref);
     void AddEdge(int a, int b, bool dashed = false);
+    void SetTarget(int id, int node, const std::wstring& find = L"", int line = 0);
     void Layout();
     int HitTest(float x, float y) const;
 };

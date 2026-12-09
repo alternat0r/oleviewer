@@ -2,6 +2,9 @@
 #include <windows.h>
 #include "doc.h"
 #include "zip.h"
+#include "xlm.h"
+#include "rtf.h"
+#include "shellcode.h"
 #include <cstring>
 #include <cstdio>
 #include <map>
@@ -53,7 +56,7 @@ std::wstring Document::KindName(NodeKind k) {
     switch (k) {
     case NK_ROOT: return L"root"; case NK_STORAGE: return L"storage"; case NK_STREAM: return L"stream";
     case NK_FOLDER: return L"folder"; case NK_PART: return L"part"; case NK_PAYLOAD: return L"payload";
-    case NK_VBA: return L"vba"; case NK_OBJECT: return L"object";
+    case NK_VBA: return L"vba"; case NK_OBJECT: return L"object"; case NK_XLM: return L"xlm"; case NK_ASM: return L"asm"; case NK_VARS: return L"vars";
     }
     return L"?";
 }
@@ -94,7 +97,7 @@ int Document::Find(const std::wstring& path) const {
 }
 
 bool Document::Load(const std::wstring& file, std::wstring& err) {
-    m_nodes.clear(); m_file = file; m_format.clear();
+    m_nodes.clear(); m_books.clear(); m_rtf.clear(); m_exploits.clear(); m_docVars.clear(); m_varDrops.clear(); m_file = file; m_format.clear();
     HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { err = L"Cannot open file"; return false; }
     LARGE_INTEGER sz; GetFileSizeEx(h, &sz);
@@ -114,6 +117,8 @@ bool Document::Load(const std::wstring& file, std::wstring& err) {
     else { m_format = L"Unknown"; err = L"Unrecognized format (not OLE, OOXML or RTF)"; }
     m_nodes[root].info = m_format;
     AddContainer(root, data, 0);          // 'data' stays put while m_nodes grows
+    AddDocVars(root, data);
+    DecodeVarDrops();
     m_nodes[root].data.swap(data);
     return true;
 }
@@ -209,11 +214,17 @@ void Document::Probe(int node, int depth) {
         }
         return;
     }
+    if (!_wcsicmp(nm.c_str(), L"Equation Native")) AddExploit(node);
+    if ((!_wcsicmp(nm.c_str(), L"Workbook") || !_wcsicmp(nm.c_str(), L"Book")) && XlmIsBiff8(m_nodes[node].data)) { AddWorkbook(node); return; }
     const Bytes& d = m_nodes[node].data;
     if (Cfb::IsCfb(d.data(), d.size()) || ZipIsZip(d.data(), d.size())) {
         m_nodes[node].info += Cfb::IsCfb(d.data(), d.size()) ? L" | nested OLE" : L" | nested ZIP";
         Bytes copy = d;   // AddContainer may grow m_nodes
         AddContainer(node, copy, depth + 1);
+    } else if (d.size() > 5 && !memcmp(d.data(), "{\\rt", 4) && depth < kMaxDepth) {
+        m_nodes[node].info += L" | nested RTF";
+        Bytes copy = d;
+        AddRtf(node, copy, depth + 1);
     }
 }
 
@@ -565,6 +576,12 @@ void Document::AddZip(int parent, const Bytes& data, int depth) {
         swprintf(i, 128, L"Part, %u bytes (%u compressed, %s)", e.usize, e.csize, e.method == 8 ? L"deflate" : e.method == 0 ? L"stored" : L"unsupported");
         m_nodes[n].info = i;
         if (!ok) m_nodes[n].info += L" [extract error]";
+        {   // an RTF file inside a .docx/.xlsx/.pptx: a classic way to smuggle an exploit past scanners that only look at OOXML
+            const std::wstring& nm = m_nodes[n].name;
+            bool byName = nm.size() > 4 && !_wcsicmp(nm.c_str() + nm.size() - 4, L".rtf");
+            bool byData = ok && m_nodes[n].data.size() > 5 && !memcmp(m_nodes[n].data.data(), "{\\rt", 4);
+            if (byName || byData) { m_nodes[n].hot = true; m_nodes[n].info += L" | RTF file inside an Office Open XML document"; }
+        }
         Probe(n, depth);
     }
 }
@@ -577,50 +594,375 @@ static int HexVal(uint8_t c) {
 }
 
 void Document::AddRtf(int parent, const Bytes& data, int depth) {
-    const char* key = "\\objdata";
-    size_t kl = strlen(key), idx = 0;
-    for (size_t p = 0; p + kl < data.size(); p++) {
-        if (memcmp(&data[p], key, kl)) continue;
-        size_t q = p + kl;
-        Bytes obj;
-        int hi = -1, level = 0;
-        for (; q < data.size(); q++) {
-            uint8_t c = data[q];
-            if (c == '{') level++;
-            else if (c == '}') { if (level-- == 0) break; }
-            else if (c == '\\') { while (q + 1 < data.size() && isalpha(data[q + 1])) q++; }   // skip control words
-            else { int v = HexVal(c); if (v < 0) continue; if (hi < 0) hi = v; else { obj.push_back((uint8_t)(hi << 4 | v)); hi = -1; } }
-        }
-        int n = Add(parent, NK_OBJECT, L"objdata #" + std::to_wstring(++idx));
+    auto info = std::make_shared<RtfInfo>();
+    RtfScan(data, *info);
+    for (size_t k = 0; k < info->objects.size(); k++) {
+        RtfObject& o = info->objects[k];
+        int n = Add(parent, NK_OBJECT, L"objdata #" + std::to_wstring(k + 1));
+        o.node = n;
         m_nodes[n].hasData = true;
-        m_nodes[n].info = L"RTF \\objdata, " + std::to_wstring(obj.size()) + L" bytes (OLE1 native)";
-        // OLE1 header: version, format, class name ... then data size + data
-        if (obj.size() > 12) {
-            uint32_t cl = U32(&obj[8]);
-            if (cl < 256 && 12 + cl <= obj.size())
-                m_nodes[n].info += L", class " + Widen(std::string((const char*)&obj[12], cl ? cl - 1 : 0), CP_ACP);
-        }
-        m_nodes[n].data.swap(obj);
-        // Search for an embedded compound file / zip in the decoded object.
-        const Bytes& o = m_nodes[n].data;
-        for (size_t s = 0; s + 8 < o.size(); s++) {
-            if (Cfb::IsCfb(&o[s], o.size() - s) || (ZipIsZip(&o[s], o.size() - s) && s > 0)) {
-                int e = Add(n, NK_PAYLOAD, Cfb::IsCfb(&o[s], o.size() - s) ? L"embedded.ole" : L"embedded.zip");
-                m_nodes[e].hasData = true;
-                m_nodes[e].data.assign(m_nodes[n].data.begin() + s, m_nodes[n].data.end());
-                m_nodes[e].info = L"Embedded container at offset " + std::to_wstring(s);
-                Bytes copy = m_nodes[e].data;
-                AddContainer(e, copy, depth + 1);
-                break;
+        m_nodes[n].data = o.data;
+        std::wstring i = L"RTF \\objdata, " + std::to_wstring(o.data.size()) + L" bytes";
+        if (o.ole.ok) {
+            i += o.ole.format == 1 ? L", OLE1 linked object" : o.ole.format == 2 ? L", OLE1 embedded object" : L", OLE1 object";
+            i += L", class " + Widen(o.ole.cls, CP_ACP);
+            std::string known = Ole1KnownClass(o.ole.cls);
+            if (!known.empty() && known != o.ole.cls) i += L" (" + Widen(known, CP_ACP) + L")";
+            if (!o.ole.topic.empty()) i += L", topic " + Widen(o.ole.topic, CP_ACP);
+        } else i += L" (not a valid OLE1 object)";
+        if (o.objupdate) i += L", \\objupdate";
+        m_nodes[n].info = i;
+        if (o.ole.ok && o.ole.nativeSize) o.nativeNode = AddNative(n, depth);
+        else {
+            // no OLE1 header: look for a compound file or zip anywhere in the data
+            const Bytes& b = m_nodes[n].data;
+            for (size_t s = 0; s + 8 < b.size(); s++) {
+                if (Cfb::IsCfb(&b[s], b.size() - s) || (ZipIsZip(&b[s], b.size() - s) && s > 0)) {
+                    bool cfb = Cfb::IsCfb(&b[s], b.size() - s);
+                    int e = Add(n, NK_PAYLOAD, cfb ? L"embedded.ole" : L"embedded.zip");
+                    m_nodes[e].hasData = true;
+                    m_nodes[e].data.assign(m_nodes[n].data.begin() + s, m_nodes[n].data.end());
+                    m_nodes[e].info = L"Embedded container at offset " + std::to_wstring(s);
+                    Bytes copy = m_nodes[e].data;
+                    AddContainer(e, copy, depth + 1);
+                    break;
+                }
             }
         }
-        p = q;
     }
+    for (auto& h : info->hidden) {
+        int n = Add(parent, NK_STREAM, L"Hidden data {\\*\\" + Widen(h.word, CP_ACP) + L"}");
+        h.node = n;
+        m_nodes[n].hasData = true;
+        m_nodes[n].data = h.data;
+        m_nodes[n].info = L"Hex data in an RTF group that Word ignores, " + std::to_wstring(h.data.size()) + L" bytes";
+        const Bytes& b = m_nodes[n].data;
+        if (Cfb::IsCfb(b.data(), b.size()) || ZipIsZip(b.data(), b.size())) {
+            m_nodes[n].info += Cfb::IsCfb(b.data(), b.size()) ? L" | nested OLE" : L" | nested ZIP";
+            Bytes copy = b; AddContainer(n, copy, depth + 1);
+        }
+    }
+    m_rtf.push_back({ parent, info });
+}
+
+// Native data of an OLE1 object: Package files, nested compound files, Equation Editor data.
+int Document::AddNative(int object, int depth) {
+    Ole1 ole;
+    if (!Ole1Parse(m_nodes[object].data, ole) || !ole.nativeSize) return -1;
+    std::string known = Ole1KnownClass(ole.cls);
+    bool equation = !_strnicmp(ole.cls.c_str(), "Equation", 8);
+    const uint8_t* nb = m_nodes[object].data.data() + ole.nativeOff;
+    bool nested = Cfb::IsCfb(nb, ole.nativeSize) || ZipIsZip(nb, ole.nativeSize);
+    std::wstring name = nested ? L"Native data (embedded document)" : equation ? L"Equation Native (native data)" : known == "Package" ? L"[1]Ole10Native (native data)" : L"Native data";
+    int nn = Add(object, NK_STREAM, name);
+    m_nodes[nn].hasData = true;
+    m_nodes[nn].data.assign(m_nodes[object].data.begin() + ole.nativeOff, m_nodes[object].data.begin() + ole.nativeOff + ole.nativeSize);
+    m_nodes[nn].info = L"OLE1 native data of class " + Widen(ole.cls, CP_ACP) + L", " + std::to_wstring(ole.nativeSize) + L" bytes";
+    const Bytes& nd = m_nodes[nn].data;
+    if (Cfb::IsCfb(nd.data(), nd.size()) || ZipIsZip(nd.data(), nd.size())) {
+        m_nodes[nn].info += Cfb::IsCfb(nd.data(), nd.size()) ? L" | nested OLE" : L" | nested ZIP";
+        Bytes copy = nd; AddContainer(nn, copy, depth + 1);
+    } else if (known == "Package") {
+        Bytes withSize(m_nodes[object].data.begin() + ole.nativeOff - 4, m_nodes[object].data.begin() + ole.nativeOff + ole.nativeSize);
+        std::wstring label, src; Bytes pl;
+        if (ParseOle10Native(withSize, label, src, pl)) {
+            int p = Add(nn, NK_PAYLOAD, label.empty() ? L"payload.bin" : label);
+            m_nodes[p].hasData = true;
+            m_nodes[p].info = L"Embedded file, " + std::to_wstring(pl.size()) + L" bytes, source: " + src;
+            m_nodes[p].data = pl;
+            AddContainer(p, pl, depth + 1);
+        }
+    } else if (equation) AddExploit(nn);
+    return nn;
+}
+
+void Document::AddExploit(int node) {
+    EqnExploit e;
+    const Bytes& d = m_nodes[node].data;
+    if (!EqnFind(d.data(), d.size(), e)) return;
+    auto x = std::make_shared<ExploitInfo>();
+    x->node = node; x->eq = e;
+    EqnEmulate(d.data(), d.size(), e, x->run);
+    int a = Add(node, NK_ASM, e.command.empty() ? L"Exploit code.asm" : L"Exploit command.txt");
+    {
+        const std::wstring& text = x->run.listing;
+        int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+        m_nodes[a].data.resize(len);
+        if (len) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), (LPSTR)m_nodes[a].data.data(), len, nullptr, nullptr);
+    }
+    m_nodes[a].hasData = true;
+    m_nodes[a].text = x->run.listing;
+    m_nodes[a].info = e.command.empty() ? L"x86 code hidden in an Equation Editor font name (" + e.cve + L") - followed in an emulator, nothing was run"
+                                        : L"Command line hidden in an Equation Editor font name (" + e.cve + L"), run through WinExec";
+    x->asmNode = a;
+    if (x->run.decrypted) {
+        int dn = Add(node, NK_STREAM, L"Decrypted data.bin");
+        m_nodes[dn].hasData = true;
+        m_nodes[dn].data = x->run.image;
+        m_nodes[dn].info = L"The native data after the exploit code decrypted " + std::to_wstring(x->run.decrypted) + L" bytes of itself (in the emulator)";
+        x->decryptedNode = dn;
+    }
+    m_exploits.push_back(x);
 }
 
 // ------------------------------------------------------------------ view detection
+// ------------------------------------------------------------------ Word document variables
+static bool B64Decode(const std::wstring& s, Bytes& out) {
+    out.clear();
+    unsigned acc = 0; int bits = 0; size_t n = 0;
+    for (wchar_t c : s) {
+        int v;
+        if (c >= L'A' && c <= L'Z') v = c - L'A'; else if (c >= L'a' && c <= L'z') v = c - L'a' + 26;
+        else if (c >= L'0' && c <= L'9') v = c - L'0' + 52; else if (c == L'+') v = 62; else if (c == L'/') v = 63;
+        else if (c == L'=' || c == L' ' || c == L'\r' || c == L'\n' || c == L'\t') continue;
+        else return false;
+        acc = (acc << 6) | v; bits += 6; n++;
+        if (bits >= 8) { bits -= 8; out.push_back((uint8_t)(acc >> bits)); acc &= (1u << bits) - 1; }
+    }
+    return n >= 8;
+}
+
+static std::string ToUtf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    std::string r(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &r[0], n, nullptr, nullptr);
+    return r;
+}
+
+// .doc: FibRgFcLcb97.fcStwUser -> an STTB of names (extra data 4 bytes each) followed by the values (length + UTF-16 text).
+static bool ParseStwUser(const Bytes& d, std::vector<Document::DocVar>& out) {
+    size_t p = 0, n = d.size();
+    auto u16 = [&](size_t o) { return (size_t)(d[o] | d[o + 1] << 8); };
+    if (n < 6 || u16(0) != 0xFFFF) return false;
+    size_t cdata = u16(2), cbx = u16(4);
+    if (!cdata || cdata > 200000 || cbx > 16) return false;
+    p = 6;
+    std::vector<std::wstring> names;
+    for (size_t i = 0; i < cdata; i++) {
+        if (p + 2 > n) return false;
+        size_t cch = u16(p); p += 2;
+        if (p + cch * 2 + cbx > n) return false;
+        names.emplace_back((const wchar_t*)&d[p], cch);
+        p += cch * 2 + cbx;
+    }
+    std::vector<std::wstring> vals;
+    for (size_t i = 0; i < cdata; i++) {
+        if (p + 2 > n) return false;
+        size_t cch = u16(p); p += 2;
+        if (p + cch * 2 > n) return false;
+        vals.emplace_back((const wchar_t*)&d[p], cch);
+        p += cch * 2;
+    }
+    for (size_t i = 0; i < cdata; i++) out.push_back({ names[i], vals[i] });
+    return true;
+}
+
+static std::wstring XmlUnescape(std::wstring s) {
+    static const wchar_t* from[] = { L"&lt;", L"&gt;", L"&quot;", L"&apos;", L"&amp;" };
+    static const wchar_t* to[] = { L"<", L">", L"\"", L"'", L"&" };
+    for (int k = 0; k < 5; k++)
+        for (size_t p = s.find(from[k]); p != std::wstring::npos; p = s.find(from[k], p + 1)) { s.replace(p, wcslen(from[k]), to[k]); }
+    return s;
+}
+
+void Document::AddDocVars(int root, const Bytes& file) {
+    m_docVars.clear();
+    if (Cfb::IsCfb(file.data(), file.size())) {
+        int wd = -1, t0 = -1, t1 = -1;
+        for (int c : m_nodes[root].children) {
+            if (m_nodes[c].name == L"WordDocument") wd = c;
+            else if (m_nodes[c].name == L"0Table") t0 = c;
+            else if (m_nodes[c].name == L"1Table") t1 = c;
+        }
+        if (wd < 0 || (t0 < 0 && t1 < 0) || m_nodes[wd].data.size() < 0x200) return;
+        const Bytes& w = m_nodes[wd].data;
+        auto u16 = [&](size_t o) { return (size_t)(w[o] | w[o + 1] << 8); };
+        auto u32 = [&](size_t o) { return (size_t)(w[o] | w[o + 1] << 8 | w[o + 2] << 16 | (size_t)w[o + 3] << 24); };
+        if (u16(0) != 0xA5EC) return;
+        int tn = (u16(0xA) & 0x200) ? t1 : t0;
+        if (tn < 0 || !m_nodes[tn].hasData) return;
+        const Bytes& tb = m_nodes[tn].data;
+        size_t p = 32;
+        if (p + 2 > w.size()) return;
+        p += 2 + u16(p) * 2;
+        if (p + 2 > w.size()) return;
+        p += 2 + u16(p) * 4;
+        if (p + 2 > w.size()) return;
+        size_t cb = u16(p); p += 2;
+        for (size_t idx : { (size_t)60, (size_t)61, (size_t)59 }) {          // StwUser (position differs between documents of this layout)
+            if (idx >= cb || p + 8 * idx + 8 > w.size()) continue;
+            size_t fc = u32(p + 8 * idx), lcb = u32(p + 8 * idx + 4);
+            if (!lcb || fc > tb.size() || lcb > tb.size() - fc) continue;
+            Bytes d(tb.begin() + fc, tb.begin() + fc + lcb);
+            std::vector<DocVar> v;
+            if (ParseStwUser(d, v)) { m_docVars = v; break; }
+        }
+    } else if (ZipIsZip(file.data(), file.size())) {
+        for (size_t i = 0; i < m_nodes.size(); i++) {
+            const Node& n = m_nodes[i];
+            if (n.kind != NK_PART || n.name != L"settings.xml" || !n.hasData) continue;
+            std::wstring x = Widen(std::string(n.data.begin(), n.data.end()), CP_UTF8);
+            for (size_t p = x.find(L"docVar "); p != std::wstring::npos; p = x.find(L"docVar ", p + 1)) {
+                size_t e = x.find(L'>', p);
+                if (e == std::wstring::npos) break;
+                std::wstring el = x.substr(p, e - p);
+                auto attr = [&](const wchar_t* nm) {
+                    size_t q = el.find(std::wstring(nm) + L"=");
+                    if (q == std::wstring::npos) return std::wstring();
+                    q += wcslen(nm) + 1;
+                    if (q >= el.size() || (el[q] != L'"' && el[q] != L'\'')) return std::wstring();
+                    size_t z = el.find(el[q], q + 1);
+                    return z == std::wstring::npos ? std::wstring() : XmlUnescape(el.substr(q + 1, z - q - 1));
+                };
+                std::wstring nm = attr(L"w:name"), val = attr(L"w:val");
+                if (nm.empty()) nm = attr(L"name");
+                if (val.empty()) val = attr(L"val");
+                if (!nm.empty()) m_docVars.push_back({ nm, val });
+            }
+            break;
+        }
+    }
+    if (m_docVars.empty()) return;
+    // listing: runs of long numbered variables (chunk0, chunk1, ...) are summarised
+    std::wstring s;
+    size_t total = 0;
+    for (auto& v : m_docVars) total += v.value.size();
+    s += L"' " + std::to_wstring(m_docVars.size()) + L" document variables, " + std::to_wstring(total) + L" characters. Macros read them with ThisDocument.Variables(\"name\").\r\n\r\n";
+    auto prefix = [](const std::wstring& nm) { size_t e = nm.size(); while (e > 0 && iswdigit(nm[e - 1])) e--; return nm.substr(0, e); };
+    for (size_t i = 0; i < m_docVars.size();) {
+        std::wstring pf = prefix(m_docVars[i].name);
+        size_t j = i; size_t chars = 0;
+        while (j < m_docVars.size() && pf != m_docVars[j].name && prefix(m_docVars[j].name) == pf && m_docVars[j].value.size() > 64) { chars += m_docVars[j].value.size(); j++; }
+        if (j - i >= 4) {
+            long lo = 0x7FFFFFFF, hi = -1;
+            for (size_t k = i; k < j; k++) { long v = wcstol(m_docVars[k].name.c_str() + pf.size(), nullptr, 10); if (v < lo) lo = v; if (v > hi) hi = v; }
+            s += pf + L"* = " + std::to_wstring(j - i) + L" variables (" + pf + std::to_wstring(lo) + L" ... " + pf + std::to_wstring(hi) + L"), " + std::to_wstring(chars) + L" characters of data\r\n";
+            s += L"    first value: " + m_docVars[i].value.substr(0, 80) + L"...\r\n";
+            i = j;
+            continue;
+        }
+        const std::wstring& v = m_docVars[i].value;
+        s += m_docVars[i].name + L" = " + (v.size() > 300 ? v.substr(0, 300) + L"... (" + std::to_wstring(v.size()) + L" characters)" : v) + L"\r\n";
+        i++;
+    }
+    int n = Add(root, NK_VARS, L"Document variables");
+    m_nodes[n].hasData = true;
+    std::string u = ToUtf8(s);
+    m_nodes[n].data.assign({ 0xEF, 0xBB, 0xBF });
+    m_nodes[n].data.insert(m_nodes[n].data.end(), u.begin(), u.end());
+    m_nodes[n].info = std::to_wstring(m_docVars.size()) + L" Word document variables, " + std::to_wstring(total) + L" characters";
+}
+
+// A macro that joins numbered variables, Base64-decodes them and (optionally) XORs with a key variable: rebuild the file it writes.
+void Document::DecodeVarDrops() {
+    m_varDrops.clear();
+    if (m_docVars.size() < 2) return;
+    int vars = -1;
+    for (size_t i = 0; i < m_nodes.size(); i++) if (m_nodes[i].kind == NK_VARS) vars = (int)i;
+    std::wstring mac; int module = -1;
+    for (size_t i = 0; i < m_nodes.size(); i++) {
+        if (m_nodes[i].kind != NK_VBA) continue;
+        std::wstring l = m_nodes[i].text;
+        for (auto& c : l) c = (wchar_t)towlower(c);
+        if (l.find(L"variables(") == std::wstring::npos) continue;
+        if (module < 0) module = (int)i;
+        mac += l + L"\n";
+    }
+    if (module < 0 || vars < 0) return;
+    bool hasXor = mac.find(L" xor ") != std::wstring::npos;
+    // names the macro reads by literal: Variables("enckey")
+    std::vector<std::wstring> refs;
+    for (size_t p = mac.find(L"variables(\""); p != std::wstring::npos; p = mac.find(L"variables(\"", p + 1)) {
+        size_t s = p + 11, e = mac.find(L'"', s);
+        if (e != std::wstring::npos) refs.push_back(mac.substr(s, e - s));
+    }
+    auto lower = [](std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; };
+    auto prefixOf = [](const std::wstring& nm, long& num) {
+        size_t e = nm.size(); while (e > 0 && iswdigit(nm[e - 1])) e--;
+        if (e == nm.size() || nm.size() - e > 9) return std::wstring(L"\x01");
+        num = wcstol(nm.c_str() + e, nullptr, 10);
+        return nm.substr(0, e);
+    };
+    std::map<std::wstring, std::vector<std::pair<long, size_t>>> groups;
+    for (size_t i = 0; i < m_docVars.size(); i++) {
+        long num; std::wstring pf = prefixOf(m_docVars[i].name, num);
+        if (pf != L"\x01" && !pf.empty()) groups[pf].push_back({ num, i });
+    }
+    std::wstring bestPf; size_t bestChars = 0;
+    for (auto& g : groups) {
+        if (g.second.size() < 2 || mac.find(L"\"" + lower(g.first) + L"\"") == std::wstring::npos) continue;
+        size_t c = 0; for (auto& e : g.second) c += m_docVars[e.second].value.size();
+        if (c > bestChars) { bestChars = c; bestPf = g.first; }
+    }
+    if (bestPf.empty()) return;
+    auto& grp = groups[bestPf];
+    std::sort(grp.begin(), grp.end());
+    std::wstring joined;
+    for (auto& e : grp) joined += m_docVars[e.second].value;
+    auto plausible = [](const Bytes& b) {
+        if (b.size() < 16) return false;
+        if (b[0] == 'M' && b[1] == 'Z') return true;
+        if (!memcmp(b.data(), "PK\x03\x04", 4) || !memcmp(b.data(), "{\\rt", 4) || !memcmp(b.data(), "%PDF", 4) || !memcmp(b.data(), "\xD0\xCF\x11\xE0", 4)) return true;
+        size_t lim = b.size() < 4096 ? b.size() : 4096, pr = 0;
+        for (size_t k = 0; k < lim; k++) if ((b[k] >= 32 && b[k] < 127) || b[k] == '\r' || b[k] == '\n' || b[k] == '\t') pr++;
+        return pr * 100 >= lim * 92;
+    };
+    auto isName = [&](const std::wstring& nm) { for (auto& e : grp) if (m_docVars[e.second].name == nm) return true; return false; };
+    Bytes raw; bool isB64 = B64Decode(joined, raw);
+    Bytes best; std::wstring keyName, key; bool usedXor = false, usedB64 = false;
+    for (int pass = 0; pass < 2 && best.empty(); pass++) {
+        Bytes base;
+        if (pass == 0 && isB64) { base = raw; usedB64 = true; }
+        else if (pass == 1) { std::string u = ToUtf8(joined); base.assign(u.begin(), u.end()); usedB64 = false; }
+        else continue;
+        if (hasXor) {
+            for (auto& rn : refs) {
+                if (isName(rn)) continue;
+                for (auto& v : m_docVars) {
+                    if (_wcsicmp(v.name.c_str(), rn.c_str()) || v.value.empty() || v.value.size() > 256) continue;
+                    std::string k = ToUtf8(v.value);
+                    Bytes x(base.size());
+                    size_t lim = base.size() < 8192 ? base.size() : 8192;
+                    Bytes head(lim);
+                    for (size_t i = 0; i < lim; i++) head[i] = base[i] ^ (uint8_t)k[i % k.size()];
+                    if (!plausible(head)) continue;
+                    for (size_t i = 0; i < base.size(); i++) x[i] = base[i] ^ (uint8_t)k[i % k.size()];
+                    best.swap(x); keyName = v.name; key = v.value; usedXor = true;
+                    break;
+                }
+                if (!best.empty()) break;
+            }
+        }
+        if (best.empty() && plausible(base)) { best = base; }
+    }
+    if (best.empty()) return;
+    std::wstring fname = L"payload.bin";
+    for (auto& rn : refs) {
+        if (isName(rn)) continue;
+        for (auto& v : m_docVars) {
+            if (_wcsicmp(v.name.c_str(), rn.c_str()) || v.value.empty() || v.value.size() > 64) continue;
+            size_t dot = v.value.find_last_of(L'.');
+            if (dot != std::wstring::npos && v.value.size() - dot >= 3 && v.value.size() - dot <= 5 && v.value.find_first_of(L"\\/:*?\"<>|") == std::wstring::npos) fname = v.value;
+        }
+    }
+    VarDrop d;
+    d.varsNode = vars; d.moduleNode = module; d.prefix = bestPf; d.chunks = (int)grp.size(); d.chars = bestChars;
+    d.base64 = usedB64; d.xorKey = usedXor; d.keyName = keyName; d.key = key; d.fileName = fname;
+    int pn = Add(vars, NK_PAYLOAD, fname);
+    m_nodes[pn].hasData = true;
+    m_nodes[pn].info = L"Rebuilt from " + std::to_wstring(grp.size()) + L" document variables (" + bestPf + L"*)" + (usedB64 ? L", Base64-decoded" : L"") +
+                       (usedXor ? L", XOR key " + keyName : L"") + L" - " + std::to_wstring(best.size()) + L" bytes, nothing was run";
+    m_nodes[pn].data = best;
+    d.payloadNode = pn;
+    Bytes copy = best;
+    AddContainer(pn, copy, 1);
+    m_varDrops.push_back(d);
+}
+
 ViewHint Document::Detect(const Node& n) {
-    if (n.kind == NK_VBA) return VH_VBA;
+    if (n.kind == NK_VBA || n.kind == NK_XLM) return VH_VBA;
+    if (n.kind == NK_ASM || n.kind == NK_VARS) return VH_TEXT;
     const Bytes& d = n.data;
     if (d.empty()) return VH_TEXT;
     size_t lim = d.size() < 4096 ? d.size() : 4096, i = 0;
@@ -633,4 +975,57 @@ ViewHint Document::Detect(const Node& n) {
         if ((c >= 32 && c < 127) || c == '\r' || c == '\n' || c == '\t' || c >= 0x80) printable++;
     }
     return printable * 100 >= lim * 97 ? VH_TEXT : VH_HEX;
+}
+
+std::wstring Document::VbaRole(const Node& n) {
+    if (n.kind != NK_VBA) return L"";
+    size_t p = n.text.find(L"Attribute VB_Base");
+    if (p == std::wstring::npos) {
+        if (n.text.find(L"VB_PredeclaredId = False") != std::wstring::npos && n.text.find(L"VB_Exposed") != std::wstring::npos) return L"Class";
+        return L"";
+    }
+    size_t q = n.text.find(L'"', p), e = q == std::wstring::npos ? q : n.text.find(L'"', q + 1);
+    if (e == std::wstring::npos) return L"";
+    std::wstring b = n.text.substr(q + 1, e - q - 1);
+    for (auto& c : b) c = (wchar_t)towupper(c);
+    if (b.find(L"THISDOCUMENT") != std::wstring::npos) return L"ThisDocument";
+    if (b.find(L"{00020819") != std::wstring::npos) return L"ThisWorkbook";
+    if (b.find(L"{00020820") != std::wstring::npos) return L"Sheet";
+    if (b.find(L"{C62A69F0") != std::wstring::npos) return L"UserForm";
+    if (b.find(L"{00020906") != std::wstring::npos) return L"ThisDocument";
+    return L"Class";
+}
+
+// ------------------------------------------------------------------ Excel 97-2003 workbook
+void Document::AddWorkbook(int node) {
+    auto book = std::make_shared<XlmBook>();
+    XlmParse(m_nodes[node].data, *book);
+    int bi = (int)m_books.size();
+    m_books.push_back(book);
+    m_nodes[node].xlmBook = bi;
+    std::wstring info = L" | Excel workbook (BIFF8): " + std::to_wstring(book->sheets.size()) + L" sheet(s)";
+    if (int m = book->MacroSheets()) info += L", " + std::to_wstring(m) + L" Excel 4.0 macro sheet(s)";
+    if (book->encrypted) info += L", encrypted: " + book->encryption;
+    m_nodes[node].info += info;
+    if (book->decrypted) {
+        int d = Add(node, NK_STREAM, L"Workbook (decrypted)");
+        m_nodes[d].hasData = true;
+        m_nodes[d].data = book->plain;
+        m_nodes[d].xlmBook = bi;
+        m_nodes[d].info = L"Workbook stream decrypted with " + book->encryption;
+    }
+    for (size_t s = 0; s < book->sheets.size(); s++) {
+        if (book->sheets[s].type != 1) continue;
+        std::wstring text = XlmListing(*book, (int)s);
+        int n = Add(node, NK_XLM, book->sheets[s].name + L".xlm");
+        Node& x = m_nodes[n];
+        x.xlmBook = bi; x.xlmSheet = (int)s;
+        x.text = text;
+        int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+        x.data.resize(len);
+        if (len) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), (LPSTR)x.data.data(), len, nullptr, nullptr);
+        x.hasData = true;
+        x.info = L"Excel 4.0 macro sheet \"" + book->sheets[s].name + L"\", " + XlmVisibility(book->sheets[s].vis) + L", " +
+                 std::to_wstring(book->sheets[s].formulas) + L" formula(s) - decoded from the Workbook stream";
+    }
 }

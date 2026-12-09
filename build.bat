@@ -68,8 +68,8 @@ set LIBS=%CRT% user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.
 
 if not exist res\node_vba.ico powershell -NoProfile -ExecutionPolicy Bypass -File tools\mkicons.ps1 res >nul
 
-set CPP=src\cfb.cpp src\zip.cpp src\doc.cpp src\render.cpp src\analysis.cpp src\graph.cpp src\graphview.cpp src\report.cpp src\explain.cpp src\setup.cpp src\cli.cpp src\codeview.cpp src\settings.cpp src\gui.cpp src\main.cpp
-set CORE=%OBJ%\cfb.obj %OBJ%\zip.obj %OBJ%\doc.obj %OBJ%\render.obj %OBJ%\analysis.obj %OBJ%\graph.obj %OBJ%\graphview.obj %OBJ%\report.obj %OBJ%\explain.obj %OBJ%\setup.obj %OBJ%\cli.obj
+set CPP=src\cfb.cpp src\zip.cpp src\doc.cpp src\render.cpp src\analysis.cpp src\graph.cpp src\graphview.cpp src\report.cpp src\explain.cpp src\deobf.cpp src\xlm.cpp src\xlmemu.cpp src\rtf.cpp src\shellcode.cpp src\script.cpp src\setup.cpp src\cli.cpp src\codeview.cpp src\settings.cpp src\gui.cpp src\main.cpp
+set CORE=%OBJ%\cfb.obj %OBJ%\zip.obj %OBJ%\doc.obj %OBJ%\render.obj %OBJ%\analysis.obj %OBJ%\graph.obj %OBJ%\graphview.obj %OBJ%\report.obj %OBJ%\explain.obj %OBJ%\deobf.obj %OBJ%\xlm.obj %OBJ%\xlmemu.obj %OBJ%\rtf.obj %OBJ%\shellcode.obj %OBJ%\script.obj %OBJ%\setup.obj %OBJ%\cli.obj
 
 echo [1/2] oleviewer.exe (GUI + CLI)
 cl %CFLAGS% /Fo%OBJ%\ %CPP% || goto :fail

@@ -45,6 +45,11 @@ int Graph::AddNode(const std::wstring& t, const std::wstring& s, GStyle st, int 
     return (int)nodes.size() - 1;
 }
 
+void Graph::SetTarget(int id, int node, const std::wstring& find, int line) {
+    if (id < 0 || (size_t)id >= nodes.size() || (node < 0 && node != GT_DECODED)) return;
+    nodes[id].tnode = node; nodes[id].tfind = find; nodes[id].tline = line;
+}
+
 void Graph::AddEdge(int a, int b, bool dashed) {
     if (a < 0 || b < 0 || a == b) return;
     for (auto& e : edges) if (e.a == a && e.b == b) return;

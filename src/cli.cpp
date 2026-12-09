@@ -2,6 +2,7 @@
 #include <windows.h>
 #include "cli.h"
 #include "render.h"
+#include "deobf.h"
 #include "report.h"
 #include "setup.h"
 #include <cstdio>
@@ -123,7 +124,11 @@ std::wstring CliUsage() {
         L"  oleviewer info    <file> <path>          details for one node\n"
         L"  oleviewer dump    <file> <path> [-m mode] print content; mode = auto|hex|text|xml|vba|strings\n"
         L"  oleviewer vba     <file> [--explain]     print all VBA macro source code\n"
+        L"                                         (also Excel 4.0 / XLM macro sheets, decoded from the workbook)\n"
         L"                                         --explain adds a plain-English comment to each statement\n"
+        L"                     [--hide-junk] [--rename]  drop junk lines / use readable names\n"
+        L"  oleviewer deobfuscate <file>             decode hidden commands (strings joined, Chr() folded,\n"
+        L"                                         cmd ^ / FOR tricks and PowerShell -e undone); nothing is run\n"
         L"  oleviewer replace-vba <file> <module> <source.bas> [-o out]\n"
         L"                                         write a copy of the document with that macro module\n"
         L"                                         replaced (default out: <file>_edited.<ext>)\n"
@@ -150,8 +155,21 @@ ViewHint ParseMode(const std::wstring& m) {
 
 void PrintNode(const Line& l) { out.Line(l); }
 
-void Dump(const Node& n, ViewHint mode, bool explain = false) {
-    std::unique_ptr<LineSource> src(CreateSource(n, mode, explain));
+void Dump(const Node& n, ViewHint mode, const VbaView& v = VbaView()) {
+    std::unique_ptr<LineSource> src(CreateSource(n, mode, v));
+    Line l;
+    for (size_t i = 0; i < src->Count(); i++) { src->Get(i, l); PrintNode(l); }
+}
+
+std::vector<int> VbaModules(const Document& doc) {
+    std::vector<int> m;
+    for (size_t i = 0; i < doc.Nodes().size(); i++) if (doc.Nodes()[i].kind == NK_VBA || doc.Nodes()[i].kind == NK_XLM) m.push_back((int)i);
+    return m;
+}
+
+// Prints the decoded-commands listing with headings and URLs colored.
+void PrintDecoded(const std::wstring& text) {
+    std::unique_ptr<LineSource> src(CreateDecodedSource(text));
     Line l;
     for (size_t i = 0; i < src->Count(); i++) { src->Get(i, l); PrintNode(l); }
 }
@@ -202,7 +220,7 @@ int ExtractTree(const Document& doc, int id, const std::wstring& dir) {
 
 bool IsCliCommand(const wchar_t* a) {
     static const wchar_t* cmds[] = { L"list", L"info", L"dump", L"vba", L"extract", L"extract-all", L"help", L"report", L"flow",
-                                     L"replace-vba", L"--install", L"--uninstall", L"-h", L"--help", L"/?", L"-?", L"--version", nullptr };
+                                     L"replace-vba", L"deobfuscate", L"deobf", L"--install", L"--uninstall", L"-h", L"--help", L"/?", L"-?", L"--version", nullptr };
     for (int i = 0; cmds[i]; i++) if (!_wcsicmp(a, cmds[i])) return true;
     return false;
 }
@@ -223,7 +241,8 @@ int RunCli(int argc, wchar_t** argv) {
         else if (a == L"--color") colorOpt = 1;
         else if (a == L"--no-color") colorOpt = 0;
         else if (a == L"--no-source" || a == L"--ole" || a == L"--macro" || a == L"--explain" || a == L"--quiet" ||
-                 a == L"--no-path" || a == L"--accept-disclaimer") flags.push_back(a);
+                 a == L"--no-path" || a == L"--accept-disclaimer" ||
+                 a == L"--hide-junk" || a == L"--rename") flags.push_back(a);
         else pos.push_back(a);
     }
     std::wstring cmd = argv[1];
@@ -287,10 +306,12 @@ int RunCli(int argc, wchar_t** argv) {
             l.text = Fmt(L"%12s  %-8s  ", sz.c_str(), Document::KindName(n.kind).c_str());
             size_t s = l.text.size();
             l.spans.push_back({ 0, 12, C_NUMBER });
-            Color kc = n.kind == NK_VBA ? C_ALERT : n.kind == NK_PAYLOAD || n.kind == NK_OBJECT ? C_STRING : (n.children.empty() ? C_ATTR : C_TAG);
+            Color kc = n.kind == NK_VBA || n.kind == NK_XLM || n.kind == NK_ASM || n.hot ? C_ALERT : n.kind == NK_PAYLOAD || n.kind == NK_OBJECT ? C_STRING : (n.children.empty() ? C_ATTR : C_TAG);
             l.spans.push_back({ 14, 8, kc });
             l.text += n.path.substr(n.path.find(L'/') + 1);
             l.spans.push_back({ (uint32_t)s, (uint32_t)(l.text.size() - s), n.children.empty() ? C_TEXT : C_KEYWORD });
+            std::wstring role = Document::VbaRole(n);
+            if (!role.empty()) { size_t r = l.text.size(); l.text += L"  (" + role + L")"; l.spans.push_back({ (uint32_t)r, (uint32_t)(l.text.size() - r), C_COMMENT }); }
             out.Line(l);
         }
     } else if (cmd == L"info") {
@@ -301,19 +322,46 @@ int RunCli(int argc, wchar_t** argv) {
             out.Write(L"Children: " + std::to_wstring(n.children.size()) + L"\nDetails:  " + n.info + L"\n");
         }
     } else if (cmd == L"dump") {
-        int id; if (!need(id)) rc = 1; else Dump(doc.Get(id), ParseMode(mode));
+        int id; if (!need(id)) rc = 1; else {
+            VbaView v;
+            Deobf d;
+            v.explain = has(L"--explain"); v.hideJunk = has(L"--hide-junk");
+            if ((doc.Get(id).kind == NK_VBA || doc.Get(id).kind == NK_XLM) && (v.explain || v.hideJunk || has(L"--rename"))) {
+                Deobfuscate(doc, VbaModules(doc), d);
+                v.notes = &d.notes[id];
+                if (has(L"--rename")) v.rename = &d.rename;
+            }
+            Dump(doc.Get(id), ParseMode(mode), v);
+        }
+    } else if (cmd == L"deobfuscate" || cmd == L"deobf") {
+        std::vector<int> mods = VbaModules(doc);
+        if (mods.empty()) { out.Write(L"No macros found.\n"); rc = 3; }
+        else {
+            Deobf d;
+            Deobfuscate(doc, mods, d);
+            std::wstring s = DecodedText(d, doc);
+            PrintDecoded(has(L"--rename") ? RenameWords(s, d.rename) : s);
+        }
     } else if (cmd == L"vba") {
         int found = 0;
-        for (auto& n : doc.Nodes()) {
-            if (n.kind != NK_VBA) continue;
+        Deobf d;
+        bool rename = has(L"--rename");
+        if (has(L"--explain") || has(L"--hide-junk") || rename) Deobfuscate(doc, VbaModules(doc), d);
+        for (size_t ni = 0; ni < doc.Nodes().size(); ni++) {
+            const Node& n = doc.Nodes()[ni];
+            if (n.kind != NK_VBA && n.kind != NK_XLM) continue;
             Line h; h.text = L"' ==== " + n.path + L" ====";
             h.spans.push_back({ 0, (uint32_t)h.text.size(), C_COMMENT });
             out.Line(h);
-            Dump(n, VH_VBA, has(L"--explain"));
+            VbaView v;
+            v.explain = has(L"--explain"); v.hideJunk = has(L"--hide-junk");
+            v.notes = &d.notes[(int)ni];
+            if (rename) v.rename = &d.rename;
+            Dump(n, VH_VBA, v);
             out.Write(L"\n");
             found++;
         }
-        if (!found) { out.Write(L"No VBA macros found.\n"); rc = 3; }
+        if (!found) { out.Write(L"No macros found.\n"); rc = 3; }
     } else if (cmd == L"extract") {
         int id; if (!need(id)) rc = 1; else {
             const Node& n = doc.Get(id);

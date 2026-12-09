@@ -84,6 +84,12 @@
     <ClCompile Include="src\graphview.cpp" />
     <ClCompile Include="src\report.cpp" />
     <ClCompile Include="src\explain.cpp" />
+    <ClCompile Include="src\deobf.cpp" />
+    <ClCompile Include="src\xlm.cpp" />
+    <ClCompile Include="src\xlmemu.cpp" />
+    <ClCompile Include="src\rtf.cpp" />
+    <ClCompile Include="src\shellcode.cpp" />
+    <ClCompile Include="src\script.cpp" />
     <ClCompile Include="src\setup.cpp" />
     <ClCompile Include="src\cli.cpp" />
     <ClCompile Include="src\codeview.cpp" />
@@ -101,6 +107,10 @@
     <ClInclude Include="src\graphview.h" />
     <ClInclude Include="src\report.h" />
     <ClInclude Include="src\explain.h" />
+    <ClInclude Include="src\deobf.h" />
+    <ClInclude Include="src\xlm.h" />
+    <ClInclude Include="src\rtf.h" />
+    <ClInclude Include="src\shellcode.h" />
     <ClInclude Include="src\setup.h" />
     <ClInclude Include="src\cli.h" />
     <ClInclude Include="src\codeview.h" />

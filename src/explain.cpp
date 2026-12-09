@@ -545,7 +545,7 @@ std::wstring Statement(const Toks& t, size_t a) {
 }
 } // namespace
 
-std::vector<std::wstring> ExplainVbaLines(const std::vector<std::wstring>& lines) {
+std::vector<std::wstring> ExplainVbaLines(const std::vector<std::wstring>& lines, const std::map<size_t, LineNote>* extra) {
     std::vector<std::wstring> out(lines.size());
     std::wstring curFn;                              // function being defined: "Name = x" sets its result
     for (size_t i = 0; i < lines.size(); i++) {
@@ -562,13 +562,16 @@ std::vector<std::wstring> ExplainVbaLines(const std::vector<std::wstring>& lines
             logical += L' ';
         }
         Toks t = Lex(logical);
+        const LineNote* ln = nullptr;
+        if (extra) { auto f = extra->find(i); if (f != extra->end()) ln = &f->second; }
+        if (ln && ln->junk) { out[i] = ln->text; i = j; continue; }
         if (!t.empty()) {
-            std::wstring s = Statement(t, 0);
+            std::wstring s = ln ? ln->text : Statement(t, 0);
             if (s.compare(0, 18, L"Start of function ") == 0 || s.compare(0, 18, L"Start of property ") == 0) {
                 for (size_t k = 0; k + 1 < t.size(); k++)
                     if (IsId(t, k, L"Function") || IsId(t, k, L"Get")) { curFn = t[k + 1].s; break; }
             } else if (IsId(t, 0, L"End") && (IsId(t, 1, L"Function") || IsId(t, 1, L"Property"))) curFn.clear();
-            else if (!curFn.empty() && t[0].t == T_ID && Eq(t[0].s, curFn.c_str()) && IsOp(t, 1, L"="))
+            else if (!ln && !curFn.empty() && t[0].t == T_ID && Eq(t[0].s, curFn.c_str()) && IsOp(t, 1, L"="))
                 s = L"Returns " + Text(t, 2, t.size(), 40) + L" as the result of " + curFn;
             std::vector<std::wstring> notes;
             ScanNotes(t, notes);

@@ -23,8 +23,8 @@ enum {
     IDM_MODE_AUTO, IDM_MODE_HEX, IDM_MODE_TEXT, IDM_MODE_XML, IDM_MODE_VBA, IDM_MODE_STRINGS,
     IDM_ZOOMIN, IDM_ZOOMOUT, IDM_ZOOMRESET, IDM_ABOUT, IDM_NEXTVBA, IDM_CLOSE, IDM_SETTINGS,
     IDM_FLOW_OLE, IDM_FLOW_MACRO, IDM_REPORT, IDM_SAVEPNG, IDM_FIT,
-    IDM_EXPLAIN, IDM_EDITMACRO, IDM_EDIT_APPLY, IDM_EDIT_CANCEL, IDM_SAVEDOC, IDM_DISCLAIMER, ID_MACROEDIT,
-    IDM_COPYLINE, IDM_COPYALL, IDM_FINDSEL
+    IDM_ESCAPE, IDM_EXPLAIN, IDM_EDITMACRO, IDM_EDIT_APPLY, IDM_EDIT_CANCEL, IDM_SAVEDOC, IDM_DISCLAIMER, ID_MACROEDIT,
+    IDM_COPYLINE, IDM_COPYALL, IDM_FINDSEL, IDM_HIDEJUNK, IDM_READABLE, IDM_DECODED, IDM_GOTODEF, IDM_WRAP, IDM_TREE_EXPAND, IDM_TREE_COLLAPSE, IDM_VIEW_CODE
 };
 
 static HINSTANCE g_hi;
@@ -38,21 +38,29 @@ static HWND g_edit, g_editInfo, g_editApply, g_editCancel;   // macro editor (sh
 static HFONT g_editFont;
 static HBRUSH g_editBrush;
 static WNDPROC g_editOrigProc;
+#define WM_APP_TREELEFT (WM_APP + 9)
+static void ShowWelcome();
 static int g_editing = -1;            // node being edited, -1 = not editing
 static Document g_doc;
 static bool g_loaded = false;
 static ViewHint g_mode = VH_AUTO;
-static int g_split = 300, g_findH = 26;
+static int g_split = 300, g_findH = 26, g_tbH = 0;
+static HWND g_toolbar;
 static bool g_splitting = false;
 static WNDPROC g_findOrigProc;
 
-static int Selected() {
+static const LPARAM kDecodedItem = 0x7FFFFFF0;     // tree item "Decoded commands" (not a document node)
+static HTREEITEM g_decodedItem;
+
+static LPARAM SelectedParam() {
     HTREEITEM it = TreeView_GetSelection(g_tree);
     if (!it) return -1;
     TVITEMW tv = { TVIF_PARAM }; tv.hItem = it;
     TreeView_GetItem(g_tree, &tv);
-    return (int)tv.lParam;
+    return tv.lParam;
 }
+static int Selected() { LPARAM p = SelectedParam(); return p == kDecodedItem ? -1 : (int)p; }
+static bool DecodedSelected() { return g_loaded && SelectedParam() == kDecodedItem; }
 
 static void SetStatus(int part, const std::wstring& s) { SendMessageW(g_status, SB_SETTEXTW, part, (LPARAM)s.c_str()); }
 
@@ -116,13 +124,44 @@ static HTREEITEM FindTreeItem(int id) {
     return nullptr;
 }
 
+// Items that are an RTF inside an Office file, or hold a URL / suspicious code: bold (the tree measures the width itself) - the red comes from custom draw.
+static bool Highlighted(int id) {
+    return id >= 0 && id < (int)g_doc.Nodes().size() && (g_doc.Get(id).hot || (g_loaded && g_an.suspicious.count(id)));
+}
+
+static void ApplyHighlight() {
+    std::vector<HTREEITEM> stack{ TreeView_GetRoot(g_tree) };
+    while (!stack.empty()) {
+        HTREEITEM it = stack.back(); stack.pop_back();
+        for (; it; it = TreeView_GetNextSibling(g_tree, it)) {
+            TVITEMW tv = { TVIF_PARAM }; tv.hItem = it; TreeView_GetItem(g_tree, &tv);
+            if (tv.lParam != kDecodedItem) {
+                TVITEMW s = { TVIF_STATE }; s.hItem = it; s.stateMask = TVIS_BOLD; s.state = Highlighted((int)tv.lParam) ? TVIS_BOLD : 0;
+                TreeView_SetItem(g_tree, &s);
+            }
+            if (HTREEITEM c = TreeView_GetChild(g_tree, it)) stack.push_back(c);
+        }
+    }
+    InvalidateRect(g_tree, nullptr, FALSE);
+}
+
 static void SelectNode(int id) {
     if (HTREEITEM it = FindTreeItem(id)) { TreeView_SelectItem(g_tree, it); TreeView_EnsureVisible(g_tree, it); }
 }
 
 static void ShowNode() {
+    if (DecodedSelected()) {
+        std::wstring s = DecodedText(g_an.deobf, g_doc);
+        if (g_set.readableNames) s = RenameWords(s, g_an.deobf.rename);
+        CodeView_SetSource(g_view, CreateDecodedSource(s), false);
+        SetStatus(0, std::to_wstring(g_an.deobf.chains.size()) + L" hidden command(s) decoded without running anything");
+        SetStatus(1, L"");
+        SetStatus(2, L"View: Decoded commands");
+        return;
+    }
     int id = Selected();
-    if (id < 0 || !g_loaded) { CodeView_SetSource(g_view, nullptr, false); return; }
+    if (!g_loaded) { ShowWelcome(); return; }
+    if (id < 0) { CodeView_SetSource(g_view, nullptr, false); return; }
     const Node& n = g_doc.Get(id);
     ViewHint m = g_mode == VH_AUTO ? Document::Detect(n) : g_mode;
     if (!n.hasData && n.children.size()) {
@@ -141,7 +180,13 @@ static void ShowNode() {
         CodeView_SetSource(g_view, CreateSource(holder, VH_TEXT), false);
         m = VH_TEXT;
     } else {
-        CodeView_SetSource(g_view, CreateSource(n, m, g_set.explainVba), m != VH_HEX);
+        VbaView v;
+        v.explain = g_set.explainVba;
+        v.hideJunk = g_set.hideJunk;
+        auto nf = g_an.deobf.notes.find(id);
+        if (nf != g_an.deobf.notes.end()) v.notes = &nf->second;
+        if (g_set.readableNames && n.kind == NK_VBA) v.rename = &g_an.deobf.rename;
+        CodeView_SetSource(g_view, CreateSource(n, m, v), m != VH_HEX);
     }
     SetStatus(0, n.info);
     SetStatus(1, n.hasData ? SizeStr(n.data.size()) : L"");
@@ -150,9 +195,37 @@ static void ShowNode() {
 
 // ------------------------------------------------------------------ macro editing
 static void OpenFile(const std::wstring& f, bool confirm = true);
+static void AddDecodedItem();
+
+static void ShowWelcome() {
+    static const wchar_t* kText =
+        L"== OleViewer " OLEVIEW_VERSION L"\n"
+        L"Static viewer and analyzer for Office / OLE / RTF / OOXML files. Nothing you open is ever executed.\n"
+        L"\n"
+        L"== Getting started\n"
+        L"  - Drag a file onto this window, or press Ctrl+O.\n"
+        L"  - Select an item in the tree to see its code. Items with a URL or suspicious code are red and bold.\n"
+        L"  - The status bar on the right shows the verdict once a file is loaded.\n"
+        L"\n"
+        L"== Tips\n"
+        L"  - Ctrl+7 / Ctrl+8: OLE flow and macro flow diagrams. Click a box to jump to its code.\n"
+        L"  - Ctrl+9: Decoded commands - obfuscated strings and scripts decoded without running them.\n"
+        L"  - Ctrl+M: explain macro lines; Ctrl+J: hide junk lines; Ctrl+N: readable names.\n"
+        L"  - Ctrl+1 .. Ctrl+6: switch between hex, text, XML, VBA and strings views.\n"
+        L"  - Ctrl+F: find; F3 / Shift+F3: next / previous; F8: next macro module.\n"
+        L"  - Ctrl+S: extract the selected item; Ctrl+E: extract everything; Ctrl+R: export a report.\n"
+        L"  - F2: edit a macro in memory; F12: save the document with the edited macros.\n"
+        L"  - Ctrl++ / Ctrl+- / Ctrl+0: zoom.\n"
+        L"  - Esc: exit the program (it asks first).\n"
+        L"\n"
+        L"== Command line\n"
+        L"  oleviewer.com report|list|info|dump|vba|extract|flow|deobfuscate <file>\n";
+    CodeView_SetSource(g_view, CreateDecodedSource(kText), false);
+    SetStatus(2, L"");
+}
 
 static void UpdateTitle() {
-    std::wstring t = g_loaded ? L"OleViewer - " + g_doc.FileName() + (g_doc.Modified() ? L"  *" : L"") : L"OleViewer";
+    std::wstring t = g_loaded ? L"OleViewer " OLEVIEW_VERSION L" - " + g_doc.FileName() + (g_doc.Modified() ? L"  *" : L"") : L"OleViewer " OLEVIEW_VERSION;
     SetWindowTextW(g_main, t.c_str());
 }
 
@@ -210,11 +283,14 @@ static bool ApplyEdit() {
     EndEditUi();
     if (g_doc.Get(id).modified) {
         if (HTREEITEM it = FindTreeItem(id)) {
-            std::wstring label = g_doc.Get(id).name + L"  *";
+            std::wstring role = Document::VbaRole(g_doc.Get(id));
+            std::wstring label = g_doc.Get(id).name + (role.empty() ? L"" : L"  (" + role + L")") + L"  *";
             TVITEMW tv = { TVIF_TEXT }; tv.hItem = it; tv.pszText = &label[0];
             TreeView_SetItem(g_tree, &tv);
         }
         Analyze(g_doc, g_an);
+        AddDecodedItem();
+        ApplyHighlight();
         UpdateTitle();
         SetStatus(0, L"Macro changed in memory. File > Save document as... (F12) writes a new document.");
     }
@@ -368,7 +444,8 @@ static int NodeImage(const Node& n) {
     case NK_STORAGE: return IMG_STORAGE;
     case NK_FOLDER: return IMG_ZIPFOLDER;
     case NK_PAYLOAD: return n.children.empty() ? IMG_PAYLOAD : IMG_NESTED;
-    case NK_VBA: return IMG_VBA;
+    case NK_VARS: return IMG_PAYLOAD;
+    case NK_VBA: case NK_XLM: case NK_ASM: return IMG_VBA;
     case NK_OBJECT: return IMG_OBJECT;
     case NK_PART:
         if (!n.children.empty()) return IMG_NESTED;
@@ -377,7 +454,24 @@ static int NodeImage(const Node& n) {
     }
 }
 
+// Tree: stays scrolled to the far left, unless the user scrolls it sideways by hand.
+static bool g_treeUserScroll = false, g_treeSelfScroll = false;
+static void TreeToLeft() {
+    if (g_treeUserScroll || !g_tree) return;
+    g_treeSelfScroll = true;
+    SendMessageW(g_tree, WM_HSCROLL, SB_LEFT, 0);
+    g_treeSelfScroll = false;
+}
+static LRESULT CALLBACK TreeSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if ((m == WM_HSCROLL && !g_treeSelfScroll) || m == WM_MOUSEHWHEEL || (m == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(w) & MK_SHIFT)))
+        g_treeUserScroll = true;
+    if (m == WM_HSCROLL && g_treeSelfScroll == false && LOWORD(w) == SB_LEFT) g_treeUserScroll = false;   // user dragged back to the far left
+    return DefSubclassProc(h, m, w, l);
+}
+
 static void BuildTree() {
+    g_treeUserScroll = false;
+    g_decodedItem = nullptr;
     SendMessageW(g_tree, WM_SETREDRAW, FALSE, 0);
     TreeView_DeleteAllItems(g_tree);
     std::vector<HTREEITEM> items(g_doc.Nodes().size());
@@ -388,7 +482,8 @@ static void BuildTree() {
         is.hInsertAfter = TVI_LAST;
         is.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
         is.item.iImage = is.item.iSelectedImage = NodeImage(n);
-        is.item.pszText = (LPWSTR)n.name.c_str();
+        std::wstring role = Document::VbaRole(n), label = role.empty() ? n.name : n.name + L"  (" + role + L")";
+        is.item.pszText = (LPWSTR)label.c_str();
         is.item.lParam = (LPARAM)i;
         items[i] = TreeView_InsertItem(g_tree, &is);
     }
@@ -403,8 +498,26 @@ static void BuildTree() {
     SendMessageW(g_tree, WM_SETREDRAW, TRUE, 0);
     // Select the first VBA module if present (most interesting), else root.
     HTREEITEM sel = items.empty() ? nullptr : items[0];
-    for (size_t i = 0; i < items.size(); i++) if (g_doc.Get((int)i).kind == NK_VBA) { sel = items[i]; break; }
+    for (size_t i = 0; i < items.size(); i++) if (g_doc.Get((int)i).kind == NK_VBA || g_doc.Get((int)i).kind == NK_XLM || g_doc.Get((int)i).kind == NK_ASM) { sel = items[i]; break; }
     if (sel) { TreeView_SelectItem(g_tree, sel); TreeView_EnsureVisible(g_tree, sel); }
+}
+
+// "Decoded commands" item at the top of the tree when the macros hide commands.
+static void AddDecodedItem() {
+    if (g_decodedItem) { TreeView_DeleteItem(g_tree, g_decodedItem); g_decodedItem = nullptr; }
+    const Deobf& d = g_an.deobf;
+    HTREEITEM root = TreeView_GetRoot(g_tree);
+    if (!root || (d.chains.empty() && d.strings.empty())) return;
+    std::wstring label = d.chains.empty() ? L"Decoded strings (" + std::to_wstring(d.strings.size()) + L")"
+                                          : L"Decoded commands (" + std::to_wstring(d.chains.size()) + L")";
+    TVINSERTSTRUCTW is = {};
+    is.hParent = root;
+    is.hInsertAfter = TVI_FIRST;
+    is.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+    is.item.iImage = is.item.iSelectedImage = IMG_PAYLOAD;
+    is.item.pszText = &label[0];
+    is.item.lParam = kDecodedItem;
+    g_decodedItem = TreeView_InsertItem(g_tree, &is);
 }
 
 static void OpenFile(const std::wstring& f, bool confirm) {
@@ -418,16 +531,58 @@ static void OpenFile(const std::wstring& f, bool confirm) {
     CodeView_SetSource(g_view, nullptr, false);       // drop references into the old document first
     g_doc = std::move(d);
     g_loaded = true;
+    g_an = Analysis();
     BuildTree();
+    PostMessageW(g_main, WM_APP_TREELEFT, 0, 0);
     UpdateTitle();
     if (!err.empty()) SetStatus(0, err);
     int vba = 0, obj = 0;
-    for (auto& n : g_doc.Nodes()) { if (n.kind == NK_VBA) vba++; if (n.kind == NK_PAYLOAD || n.kind == NK_OBJECT) obj++; }
+    for (auto& n : g_doc.Nodes()) { if (n.kind == NK_VBA || n.kind == NK_XLM) vba++; if (n.kind == NK_PAYLOAD || n.kind == NK_OBJECT) obj++; }
     wchar_t b[128];
     Analyze(g_doc, g_an);
+    AddDecodedItem();
+    ApplyHighlight();                                 // items with URLs / suspicious code are drawn red and bold
+    if (!g_flow) ShowNode();                          // again, now with the de-obfuscator's notes
     swprintf(b, 128, L"%Iu nodes, %d macro(s), %d object(s)  \x2022  %s", g_doc.Nodes().size(), vba, obj, g_an.verdict.c_str());
     SetStatus(3, b);
+    CheckMode();
     if (g_flow) { GraphView_SetGraph(g_graph, FlowGraph()); FlowStatus(); }
+    else {                                            // nothing selected automatically that stands out: the flow diagram tells more than the root item
+        int sel = Selected();
+        bool shown = sel >= 0 && g_doc.Get(sel).kind != NK_ROOT && Highlighted(sel);
+        if (!shown) {
+            bool macros = !g_an.procs.empty() && !g_an.macroFlow.nodes.empty();
+            if (macros) ShowFlow(2);
+            else if (g_an.oleFlow.nodes.size() > 1 && !g_an.suspicious.empty()) ShowFlow(1);
+            else if (!g_an.macroFlow.nodes.empty()) ShowFlow(2);
+        }
+    }
+}
+
+// Procedure name as written in the source for a (possibly renamed) word, or "".
+static std::wstring DefinitionOf(const std::wstring& word) {
+    if (word.empty() || !g_loaded) return L"";
+    std::wstring orig = word;
+    if (g_set.readableNames)
+        for (auto& r : g_an.deobf.rename) if (!_wcsicmp(r.second.c_str(), word.c_str())) { orig = r.first; break; }
+    for (auto& p : g_an.procs) if (!_wcsicmp(p.name.c_str(), orig.c_str())) return p.name;
+    return L"";
+}
+
+static void GoToDefinition(const std::wstring& word, bool beep) {
+    std::wstring name = DefinitionOf(word);
+    for (auto& p : g_an.procs) {
+        if (name.empty() || p.name != name) continue;
+        ExitFlow();
+        SelectNode(p.module);
+        if (g_set.hideJunk) ShowNode();            // make sure the view belongs to this module
+        CodeView_GotoLine(g_view, p.line);
+        CodeView_Highlight(g_view, word);
+        SetFocus(g_view);
+        SetStatus(0, L"Definition of " + word + L": " + g_doc.Get(p.module).name + L" line " + std::to_wstring(p.line) + L"  (highlighted everywhere)");
+        return;
+    }
+    if (beep) MessageBeep(MB_ICONASTERISK);
 }
 
 static void CloseDocument() {
@@ -440,9 +595,11 @@ static void CloseDocument() {
     g_an = Analysis();
     g_doc = Document();
     g_loaded = false;
-    SetWindowTextW(g_main, L"OleViewer");
+    SetWindowTextW(g_main, L"OleViewer " OLEVIEW_VERSION);
     for (int i = 0; i < 4; i++) SetStatus(i, L"");
     SetStatus(0, L"Document closed");
+    ShowWelcome();
+    CheckMode();
 }
 
 static void CmdOpen() {
@@ -518,25 +675,86 @@ static void Find(bool back) {
     if (!CodeView_Find(g_view, b, back)) { MessageBeep(MB_ICONASTERISK); SetStatus(0, std::wstring(L"Not found: ") + b); }
 }
 
+// Toolbar: [Code] [OLE flow] [Macro flow] with small drawn icons
+static HIMAGELIST MakeToolbarImages(int cx) {
+    HIMAGELIST il = ImageList_Create(cx, cx, ILC_COLOR24 | ILC_MASK, 3, 0);
+    HDC sdc = GetDC(nullptr), dc = CreateCompatibleDC(sdc);
+    const COLORREF key = RGB(255, 0, 255), ink = RGB(0x2B, 0x57, 0x9A), acc = RGB(0xC0, 0x30, 0x30);
+    HPEN pen = CreatePen(PS_SOLID, cx >= 24 ? 2 : 1, ink), penA = CreatePen(PS_SOLID, cx >= 24 ? 2 : 1, acc);
+    HBRUSH kb = CreateSolidBrush(key), fill = CreateSolidBrush(RGB(0xDC, 0xE8, 0xF8)), fillA = CreateSolidBrush(RGB(0xF8, 0xDC, 0xDC));
+    auto box = [&](int x, int y, int w, int h, bool alert) {
+        SelectObject(dc, alert ? penA : pen); SelectObject(dc, alert ? fillA : fill);
+        Rectangle(dc, x, y, x + w, y + h);
+    };
+    auto line = [&](int x0, int y0, int x1, int y1) { SelectObject(dc, pen); MoveToEx(dc, x0, y0, nullptr); LineTo(dc, x1, y1); };
+    int u = cx / 8 > 0 ? cx / 8 : 1;
+    for (int k = 0; k < 3; k++) {
+        HBITMAP bmp = CreateCompatibleBitmap(sdc, cx, cx);
+        HGDIOBJ old = SelectObject(dc, bmp);
+        RECT rc = { 0, 0, cx, cx }; FillRect(dc, &rc, kb);
+        if (k == 0) {                                     // code: a page with text lines
+            box(u, u / 2, cx - 2 * u, cx - u, false);
+            for (int i = 0; i < 4; i++) line(2 * u, 2 * u + i * (cx / 5), cx - 3 * u, 2 * u + i * (cx / 5));
+        } else if (k == 1) {                              // OLE flow: one box branching into two
+            box(0, cx / 2 - u, 3 * u, 2 * u, false);
+            line(3 * u, cx / 2, 4 * u, cx / 2); line(4 * u, 2 * u, 4 * u, cx - 2 * u);
+            line(4 * u, 2 * u, 5 * u, 2 * u); line(4 * u, cx - 2 * u, 5 * u, cx - 2 * u);
+            box(5 * u, u, 3 * u - 1, 2 * u, false); box(5 * u, cx - 3 * u, 3 * u - 1, 2 * u, true);
+        } else {                                          // macro flow: boxes in a chain
+            box(u, 0, 3 * u, 2 * u, false); line(2 * u + u / 2, 2 * u, 2 * u + u / 2, 3 * u + u / 2);
+            box(u, 3 * u + u / 2, 3 * u, 2 * u, false); line(4 * u, 4 * u + u / 2, 5 * u, 4 * u + u / 2);
+            box(5 * u, 3 * u + u / 2, 3 * u - 1, 2 * u, true);
+        }
+        SelectObject(dc, old);
+        ImageList_AddMasked(il, bmp, key);
+        DeleteObject(bmp);
+    }
+    DeleteObject(pen); DeleteObject(penA); DeleteObject(kb); DeleteObject(fill); DeleteObject(fillA);
+    DeleteDC(dc); ReleaseDC(nullptr, sdc);
+    return il;
+}
+
+static void CreateToolbar(HWND parent) {
+    g_toolbar = CreateWindowExW(0, TOOLBARCLASSNAMEW, nullptr,
+                                WS_CHILD | WS_VISIBLE | TBSTYLE_FLAT | TBSTYLE_LIST | TBSTYLE_TOOLTIPS | CCS_NOPARENTALIGN | CCS_NORESIZE | CCS_NODIVIDER,
+                                0, 0, 0, 0, parent, nullptr, g_hi, nullptr);
+    SendMessageW(g_toolbar, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    SendMessageW(g_toolbar, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_MIXEDBUTTONS);
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    SendMessageW(g_toolbar, TB_SETIMAGELIST, 0, (LPARAM)MakeToolbarImages(cx));
+    TBBUTTON b[3] = {};
+    const wchar_t* txt[3] = { L"Code", L"OLE flow", L"Macro flow" };
+    int ids[3] = { IDM_VIEW_CODE, IDM_FLOW_OLE, IDM_FLOW_MACRO };
+    for (int i = 0; i < 3; i++) {
+        b[i].iBitmap = i; b[i].idCommand = ids[i]; b[i].fsState = TBSTATE_ENABLED; b[i].fsStyle = BTNS_CHECK | BTNS_SHOWTEXT | BTNS_AUTOSIZE;
+        b[i].iString = (INT_PTR)SendMessageW(g_toolbar, TB_ADDSTRINGW, 0, (LPARAM)(std::wstring(txt[i]) + L'\0').c_str());
+    }
+    SendMessageW(g_toolbar, TB_ADDBUTTONSW, 3, (LPARAM)b);
+    SendMessageW(g_toolbar, TB_AUTOSIZE, 0, 0);
+    DWORD sz = (DWORD)SendMessageW(g_toolbar, TB_GETBUTTONSIZE, 0, 0);
+    g_tbH = HIWORD(sz) + 6;
+}
+
 static void Layout() {
     RECT r; GetClientRect(g_main, &r);
     SendMessageW(g_status, WM_SIZE, 0, 0);
     RECT sr; GetWindowRect(g_status, &sr);
-    int sh = sr.bottom - sr.top, h = r.bottom - sh;
+    int sh = sr.bottom - sr.top, T = g_tbH, h = r.bottom - sh - T;
+    if (g_toolbar) MoveWindow(g_toolbar, 0, 0, r.right, T, TRUE);
     if (g_split < 120) g_split = 120;
     if (g_split > r.right - 200) g_split = r.right - 200 > 120 ? r.right - 200 : 120;
-    MoveWindow(g_tree, 0, 0, g_split, h, TRUE);
+    MoveWindow(g_tree, 0, T, g_split, h, TRUE);
     int x = g_split + 5;
-    MoveWindow(g_findLabel, x + 6, 5, 40, g_findH - 8, TRUE);
-    MoveWindow(g_find, x + 48, 2, 260, g_findH - 4, TRUE);
-    MoveWindow(g_view, x, g_findH, r.right - x, h - g_findH, TRUE);
-    MoveWindow(g_graph, x, 0, r.right - x, h, TRUE);
+    MoveWindow(g_findLabel, x + 6, T + 5, 40, g_findH - 8, TRUE);
+    MoveWindow(g_find, x + 48, T + 2, 260, g_findH - 4, TRUE);
+    MoveWindow(g_view, x, T + g_findH, r.right - x, h - g_findH, TRUE);
+    MoveWindow(g_graph, x, T, r.right - x, h, TRUE);
     if (g_editing >= 0) {
         int bw = MulDiv(g_findH, 3, 1), right = r.right - 4;
-        MoveWindow(g_editCancel, right - bw, 2, bw, g_findH - 4, TRUE);
-        MoveWindow(g_editApply, right - 2 * bw - 6, 2, bw, g_findH - 4, TRUE);
-        MoveWindow(g_editInfo, x + 6, 5, right - 2 * bw - 18 - x, g_findH - 8, TRUE);
-        MoveWindow(g_edit, x, g_findH, r.right - x, h - g_findH, TRUE);
+        MoveWindow(g_editCancel, right - bw, T + 2, bw, g_findH - 4, TRUE);
+        MoveWindow(g_editApply, right - 2 * bw - 6, T + 2, bw, g_findH - 4, TRUE);
+        MoveWindow(g_editInfo, x + 6, T + 5, right - 2 * bw - 18 - x, g_findH - 8, TRUE);
+        MoveWindow(g_edit, x, T + g_findH, r.right - x, h - g_findH, TRUE);
     }
     int parts[4] = { r.right - 640, r.right - 460, r.right - 330, -1 };
     SendMessageW(g_status, SB_SETPARTS, 4, (LPARAM)parts);
@@ -548,6 +766,15 @@ static void CheckMode() {
     CheckMenuItem(m, IDM_FLOW_OLE, MF_BYCOMMAND | (g_flow == 1 ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_FLOW_MACRO, MF_BYCOMMAND | (g_flow == 2 ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_EXPLAIN, MF_BYCOMMAND | (g_set.explainVba ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(m, IDM_HIDEJUNK, MF_BYCOMMAND | (g_set.hideJunk ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(m, IDM_READABLE, MF_BYCOMMAND | (g_set.readableNames ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(m, IDM_WRAP, MF_BYCOMMAND | (g_set.wrapLines ? MF_CHECKED : MF_UNCHECKED));
+    if (g_toolbar) {
+        SendMessageW(g_toolbar, TB_CHECKBUTTON, IDM_VIEW_CODE, MAKELONG(g_flow == 0 && g_loaded, 0));
+        SendMessageW(g_toolbar, TB_CHECKBUTTON, IDM_FLOW_OLE, MAKELONG(g_flow == 1, 0));
+        SendMessageW(g_toolbar, TB_CHECKBUTTON, IDM_FLOW_MACRO, MAKELONG(g_flow == 2, 0));
+        for (int id : { IDM_VIEW_CODE, IDM_FLOW_OLE, IDM_FLOW_MACRO }) SendMessageW(g_toolbar, TB_ENABLEBUTTON, id, MAKELONG(g_loaded, 0));
+    }
 }
 
 static HMENU BuildMenu() {
@@ -583,6 +810,10 @@ static HMENU BuildMenu() {
     AppendMenuW(v, MF_STRING, IDM_MODE_STRINGS, L"&Strings\tCtrl+6");
     AppendMenuW(v, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(v, MF_STRING, IDM_EXPLAIN, L"&Explain macro lines\tCtrl+M");
+    AppendMenuW(v, MF_STRING, IDM_HIDEJUNK, L"Hide &junk lines\tCtrl+J");
+    AppendMenuW(v, MF_STRING, IDM_READABLE, L"Readable &names\tCtrl+N");
+    AppendMenuW(v, MF_STRING, IDM_WRAP, L"&Wrap long lines\tCtrl+L");
+    AppendMenuW(v, MF_STRING, IDM_DECODED, L"&Decoded commands\tCtrl+9");
     AppendMenuW(v, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(v, MF_STRING, IDM_FLOW_OLE, L"&OLE flow diagram\tCtrl+7");
     AppendMenuW(v, MF_STRING, IDM_FLOW_MACRO, L"&Macro flow diagram\tCtrl+8");
@@ -603,7 +834,7 @@ static HMENU BuildMenu() {
 
 static HACCEL BuildAccel() {
     ACCEL a[] = {
-        { FCONTROL | FVIRTKEY, 'O', IDM_OPEN }, { FVIRTKEY, VK_F5, IDM_RELOAD },
+        { FVIRTKEY, VK_ESCAPE, IDM_ESCAPE }, { FCONTROL | FVIRTKEY, 'O', IDM_OPEN }, { FVIRTKEY, VK_F5, IDM_RELOAD },
         { FCONTROL | FVIRTKEY, 'S', IDM_EXTRACT }, { FCONTROL | FSHIFT | FVIRTKEY, 'S', IDM_EXTRACT_TREE },
         { FCONTROL | FVIRTKEY, 'E', IDM_EXTRACT_ALL }, { FCONTROL | FVIRTKEY, 'F', IDM_FIND },
         { FVIRTKEY, VK_F3, IDM_FINDNEXT }, { FSHIFT | FVIRTKEY, VK_F3, IDM_FINDPREV }, { FVIRTKEY, VK_F8, IDM_NEXTVBA },
@@ -617,6 +848,7 @@ static HACCEL BuildAccel() {
         { FCONTROL | FVIRTKEY, 'W', IDM_CLOSE }, { FCONTROL | FVIRTKEY, VK_F4, IDM_CLOSE }, { FCONTROL | FVIRTKEY, VK_OEM_COMMA, IDM_SETTINGS },
         { FCONTROL | FVIRTKEY, 'C', IDM_COPY }, { FCONTROL | FVIRTKEY, 'A', IDM_SELALL },
         { FVIRTKEY, VK_F2, IDM_EDITMACRO }, { FVIRTKEY, VK_F12, IDM_SAVEDOC }, { FCONTROL | FVIRTKEY, 'M', IDM_EXPLAIN },
+        { FCONTROL | FVIRTKEY, 'L', IDM_WRAP }, { FCONTROL | FVIRTKEY, 'J', IDM_HIDEJUNK }, { FCONTROL | FVIRTKEY, 'N', IDM_READABLE }, { FCONTROL | FVIRTKEY, '9', IDM_DECODED },
     };
     return CreateAcceleratorTableW(a, sizeof(a) / sizeof(a[0]));
 }
@@ -643,6 +875,9 @@ static void TreeContextMenu(LPARAM lp) {
     AppendMenuW(m, MF_STRING | (data ? 0 : MF_GRAYED), IDM_EXTRACT, L"Extract to file...");
     AppendMenuW(m, MF_STRING | (id >= 0 ? 0 : MF_GRAYED), IDM_EXTRACT_TREE, L"Extract subtree to folder...");
     AppendMenuW(m, MF_STRING | (id >= 0 ? 0 : MF_GRAYED), IDM_COPYPATH, L"Copy path");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_loaded ? 0 : MF_GRAYED), IDM_TREE_EXPAND, L"Expand all");
+    AppendMenuW(m, MF_STRING | (g_loaded ? 0 : MF_GRAYED), IDM_TREE_COLLAPSE, L"Collapse all");
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_main, nullptr);
     DestroyMenu(m);
 }
@@ -651,10 +886,15 @@ static LRESULT TreeCustomDraw(NMTVCUSTOMDRAW* cd) {
     if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
     if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
         int id = (int)cd->nmcd.lItemlParam;
+        if (cd->nmcd.lItemlParam == kDecodedItem && !(cd->nmcd.uItemState & CDIS_SELECTED)) { cd->clrText = RGB(0xC0, 0x20, 0x20); return CDRF_NEWFONT; }
+        if (Highlighted(id)) {                           // RTF inside OOXML, or a URL / suspicious code: red
+            if (!(cd->nmcd.uItemState & CDIS_SELECTED)) cd->clrText = RGB(0xC0, 0x10, 0x10);
+            return CDRF_NEWFONT;
+        }
         if (id < 0 || id >= (int)g_doc.Nodes().size() || (cd->nmcd.uItemState & CDIS_SELECTED)) return CDRF_DODEFAULT;
         switch (g_doc.Get(id).kind) {
-        case NK_VBA: cd->clrText = RGB(0xC0, 0x20, 0x20); break;
-        case NK_PAYLOAD: case NK_OBJECT: cd->clrText = RGB(0xC0, 0x60, 0x00); break;
+        case NK_VBA: case NK_XLM: case NK_ASM: cd->clrText = RGB(0xC0, 0x20, 0x20); break;
+        case NK_PAYLOAD: case NK_OBJECT: case NK_VARS: cd->clrText = RGB(0xC0, 0x60, 0x00); break;
         case NK_STORAGE: case NK_FOLDER: case NK_ROOT: cd->clrText = RGB(0x10, 0x40, 0x90); break;
         default: break;
         }
@@ -837,7 +1077,7 @@ static std::wstring g_pendingFile;
 static void ApplyTreeStyle() {
     // Explorer look always; the animated extras only when animations are allowed.
     DWORD ex = TVS_EX_DOUBLEBUFFER;
-    if (!g_set.noTreeAnim) ex |= TVS_EX_FADEINOUTEXPANDOS | TVS_EX_AUTOHSCROLL;
+    if (!g_set.noTreeAnim) ex |= TVS_EX_FADEINOUTEXPANDOS;
     TreeView_SetExtendedStyle(g_tree, ex, TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS | TVS_EX_AUTOHSCROLL);
 }
 
@@ -925,9 +1165,12 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_tree = CreateWindowExW(0, WC_TREEVIEWW, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES |
                                  TVS_LINESATROOT | TVS_SHOWSELALWAYS, 0, 0, 0, 0, h, (HMENU)ID_TREE, g_hi, nullptr);
         SetWindowTheme(g_tree, L"Explorer", nullptr);
+        SetWindowSubclass(g_tree, TreeSubProc, 1, 0);
         g_graph = CreateWindowExW(0, GV_CLASS, nullptr, WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, nullptr, g_hi, nullptr);
         g_view = CreateWindowExW(0, CV_CLASS, nullptr, WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
                                  0, 0, 0, 0, h, (HMENU)ID_VIEW, g_hi, nullptr);
+        CodeView_SetWrap(g_view, g_set.wrapLines);
+        CreateToolbar(h);
         g_findLabel = CreateWindowExW(0, L"STATIC", L"Find:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, h, (HMENU)ID_FINDLABEL, g_hi, nullptr);
         g_find = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                  0, 0, 0, 0, h, (HMENU)ID_FINDEDIT, g_hi, nullptr);
@@ -992,6 +1235,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         EnableMenuItem(pm, IDM_SAVEDOC, MF_BYCOMMAND | (g_loaded && (g_doc.Modified() || g_editing >= 0) ? MF_ENABLED : MF_GRAYED));
         return 0;
     }
+    case WM_APP_TREELEFT: TreeToLeft(); return 0;
     case WM_APP_OPENFILE:
         if (!g_pendingFile.empty()) { std::wstring f; f.swap(g_pendingFile); OpenFile(f); }
         return 0;
@@ -1014,7 +1258,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (pt.x == -1) { RECT r; GetWindowRect(g_view, &r); pt.x = r.left + 40; pt.y = r.top + 40; }
             bool sel = CodeView_HasSelection(g_view), any = g_loaded && Selected() >= 0;
             int id = Selected();
-            bool vba = any && g_doc.Get(id).kind == NK_VBA;
+            bool vba = any && g_doc.Get(id).kind == NK_VBA, xlm = any && g_doc.Get(id).kind == NK_XLM;
             std::wstring s = sel ? CodeView_SelectedText(g_view) : L"";
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING | (sel ? 0 : MF_GRAYED), IDM_COPY, L"&Copy\tCtrl+C");
@@ -1030,9 +1274,17 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (any) {
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 if (vba) {
+                    std::wstring word = CodeView_WordAtCaret(g_view);
+                    if (!DefinitionOf(word).empty()) {
+                        std::wstring label = L"&Go to definition of " + word + L"\tDouble-click";
+                        AppendMenuW(m, MF_STRING, IDM_GOTODEF, label.c_str());
+                    }
                     AppendMenuW(m, MF_STRING | (g_set.explainVba ? MF_CHECKED : 0), IDM_EXPLAIN, L"E&xplain macro lines\tCtrl+M");
+                    AppendMenuW(m, MF_STRING | (g_set.hideJunk ? MF_CHECKED : 0), IDM_HIDEJUNK, L"Hide &junk lines\tCtrl+J");
+                    AppendMenuW(m, MF_STRING | (g_set.readableNames ? MF_CHECKED : 0), IDM_READABLE, L"Readable &names\tCtrl+N");
                     AppendMenuW(m, MF_STRING, IDM_EDITMACRO, L"&Edit macro\tF2");
                 }
+                if (xlm) AppendMenuW(m, MF_STRING | (g_set.explainVba ? MF_CHECKED : 0), IDM_EXPLAIN, L"E&xplain macro lines\tCtrl+M");
                 bool data = g_doc.Get(id).hasData && g_doc.Get(id).kind != NK_ROOT;
                 AppendMenuW(m, MF_STRING | (data ? 0 : MF_GRAYED), IDM_EXTRACT, L"E&xtract to file...\tCtrl+S");
             }
@@ -1060,12 +1312,30 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case GVN_ACTIVATE: {
         const Graph* g = FlowGraph();
         if (!g || (size_t)w >= g->nodes.size()) return 0;
-        const GNode& n = g->nodes[w];
-        if (g_flow == 1 && n.ref >= 0) { ExitFlow(); SelectNode(n.ref); SetFocus(g_view); }
-        else if (g_flow == 2 && n.ref >= 0 && n.ref < (int)g_an.procs.size()) {
-            const VbaProc& p = g_an.procs[n.ref];
-            ExitFlow(); SelectNode(p.module); CodeView_GotoLine(g_view, p.line); SetFocus(g_view);
-        } else MessageBeep(MB_ICONASTERISK);
+        const GNode n = g->nodes[w];                      // copy: leaving the flow view may rebuild nothing, but be safe
+        int node = n.tnode, line = n.tline;
+        if (node == GT_DECODED && !g_decodedItem) node = -1;
+        if (node < 0 && node != GT_DECODED) {                // older nodes: tree item or VBA procedure
+            if (g_flow == 1 && n.ref >= 0) node = n.ref;
+            else if (g_flow == 2 && n.ref >= 0 && n.ref < (int)g_an.procs.size()) { node = g_an.procs[n.ref].module; line = (int)g_an.procs[n.ref].line; }
+        }
+        if (node < 0 && node != GT_DECODED) { SetStatus(0, L"No code behind \"" + n.title + L"\" (it is a step in the attack, not a part of the file)"); return 0; }
+        bool same = SelectedParam() == (node == GT_DECODED ? kDecodedItem : (LPARAM)node);   // no selection change = no refresh from the tree
+        ExitFlow();
+        if (node == GT_DECODED) { TreeView_SelectItem(g_tree, g_decodedItem); TreeView_EnsureVisible(g_tree, g_decodedItem); }
+        else SelectNode(node);
+        if (same) ShowNode();
+        if (line > 0) CodeView_GotoLine(g_view, (size_t)line);
+        bool found = n.tfind.empty();
+        for (size_t s = 0; s < n.tfind.size();) {
+            size_t e = n.tfind.find(L'\n', s);
+            std::wstring piece = n.tfind.substr(s, e == std::wstring::npos ? std::wstring::npos : e - s);
+            if (!piece.empty() && CodeView_Find(g_view, piece, false)) found = true;
+            if (e == std::wstring::npos) break;
+            s = e + 1;
+        }
+        SetStatus(0, found ? L"Showing the code behind \"" + n.title + L"\"" : L"Showing \"" + n.title + L"\" (the exact text was not found in this view)");
+        SetFocus(g_view);
         return 0;
     }
     case WM_NOTIFY: {
@@ -1073,13 +1343,23 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (nh->idFrom == ID_TREE) {
             if (nh->code == TVN_BEGINDRAGW || nh->code == TVN_BEGINRDRAGW) { if (g_set.dragAnywhere) BeginWindowDrag(); return 0; }
             if (nh->code == TVN_SELCHANGINGW && g_editing >= 0) return LeaveEdit() ? FALSE : TRUE;
-            if (nh->code == TVN_SELCHANGEDW) { if (((NMTREEVIEWW*)l)->action != TVC_UNKNOWN) ExitFlow(); ShowNode(); }
+            if (nh->code == TVN_SELCHANGEDW) { if (((NMTREEVIEWW*)l)->action != TVC_UNKNOWN) ExitFlow(); ShowNode(); PostMessageW(h, WM_APP_TREELEFT, 0, 0); }
+            else if (nh->code == TVN_ITEMEXPANDEDW) PostMessageW(h, WM_APP_TREELEFT, 0, 0);
             else if (nh->code == NM_CUSTOMDRAW) return TreeCustomDraw((NMTVCUSTOMDRAW*)l);
         }
         return 0;
     }
     case WM_COMMAND: {
         int id = LOWORD(w);
+        if (id == ID_VIEW && (HWND)l == g_view) {
+            if (HIWORD(w) == CVN_CARET && g_loaded && !DecodedSelected()) {
+                std::wstring note = CodeView_Note(g_view);
+                int sel = Selected();
+                if (!note.empty()) SetStatus(0, L"Line " + std::to_wstring(CodeView_CaretLineNo(g_view)) + L": " + note);
+                else if (sel >= 0) SetStatus(0, g_doc.Get(sel).info);
+            } else if (HIWORD(w) == CVN_WORDDBL) GoToDefinition(CodeView_WordAtCaret(g_view), false);
+            return 0;
+        }
         if (g_editing >= 0) {                      // menu commands that replace the editor ask first
             static const int leave[] = { IDM_MODE_AUTO, IDM_MODE_HEX, IDM_MODE_TEXT, IDM_MODE_XML, IDM_MODE_VBA, IDM_MODE_STRINGS,
                                          IDM_FLOW_OLE, IDM_FLOW_MACRO, IDM_NEXTVBA, IDM_EXPLAIN, IDM_EXTRACT, IDM_EXTRACT_TREE,
@@ -1087,6 +1367,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             for (int x : leave) if (x == id && !LeaveEdit()) return 0;
         }
         switch (id) {
+        case IDM_ESCAPE:
+            if (GetFocus() == g_find) { SetFocus(g_view); break; }
+            if (g_flow || g_editing >= 0) break;
+            if (MessageBoxW(h, L"Exit OleViewer?", L"OleViewer", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) PostMessageW(h, WM_CLOSE, 0, 0);
+            break;
         case IDM_OPEN: CmdOpen(); break;
         case IDM_RELOAD: if (g_loaded) OpenFile(g_doc.FileName()); break;
         case IDM_CLOSE: if (g_loaded && ConfirmUnsaved()) CloseDocument(); break;
@@ -1094,7 +1379,46 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case IDM_EDIT_APPLY: ApplyEdit(); break;
         case IDM_EDIT_CANCEL: CancelEdit(); break;
         case IDM_SAVEDOC: CmdSaveDoc(); break;
+        case IDM_VIEW_CODE: if (g_flow) { ExitFlow(); if (g_loaded) ShowNode(); } break;
+        case IDM_WRAP: g_set.wrapLines = !g_set.wrapLines; g_set.Save(); CheckMode(); CodeView_SetWrap(g_view, g_set.wrapLines); break;
+        case IDM_TREE_EXPAND: case IDM_TREE_COLLAPSE: {
+            UINT flag = id == IDM_TREE_EXPAND ? TVE_EXPAND : TVE_COLLAPSE;
+            SendMessageW(g_tree, WM_SETREDRAW, FALSE, 0);
+            std::vector<HTREEITEM> st{ TreeView_GetRoot(g_tree) };
+            HTREEITEM keep = TreeView_GetSelection(g_tree);
+            while (!st.empty()) {
+                HTREEITEM it = st.back(); st.pop_back();
+                for (; it; it = TreeView_GetNextSibling(g_tree, it))
+                    if (HTREEITEM c = TreeView_GetChild(g_tree, it)) { st.push_back(c); TreeView_Expand(g_tree, it, flag); }
+            }
+            if (keep) TreeView_EnsureVisible(g_tree, keep);
+            SendMessageW(g_tree, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(g_tree, nullptr, TRUE);
+            PostMessageW(h, WM_APP_TREELEFT, 0, 0);
+            break;
+        }
         case IDM_EXPLAIN: g_set.explainVba = !g_set.explainVba; CheckMode(); if (!g_flow) ShowNode(); break;
+        case IDM_HIDEJUNK: case IDM_READABLE: {
+            (id == IDM_HIDEJUNK ? g_set.hideJunk : g_set.readableNames) ^= true;
+            g_set.Save();
+            CheckMode();
+            if (g_flow) break;
+            size_t line = CodeView_CaretLineNo(g_view);
+            ShowNode();
+            if (line > 1) CodeView_GotoLine(g_view, line);
+            if (id == IDM_HIDEJUNK && g_loaded)
+                SetStatus(0, g_set.hideJunk ? std::to_wstring(g_an.deobf.junkLines) + L" junk line(s) hidden (line numbers stay the original ones)" : L"Junk lines shown (greyed out)");
+            break;
+        }
+        case IDM_DECODED:
+            if (!g_loaded) break;
+            if (!g_decodedItem) { MessageBeep(MB_ICONASTERISK); SetStatus(0, L"No hidden commands were found in the macros"); break; }
+            ExitFlow();
+            TreeView_SelectItem(g_tree, g_decodedItem);
+            TreeView_EnsureVisible(g_tree, g_decodedItem);
+            SetFocus(g_view);
+            break;
+        case IDM_GOTODEF: GoToDefinition(CodeView_WordAtCaret(g_view), true); break;
         case IDM_DISCLAIMER: DialogBoxParamW(g_hi, MAKEINTRESOURCEW(IDD_DISCLAIMER), h, DisclaimerProc, 0); break;
         case IDM_SETTINGS: if (ShowSettingsDialog(g_hi, h)) ApplySettings(); break;
         case IDM_EXTRACT: if (g_loaded) CmdExtract(); break;
@@ -1136,7 +1460,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int s = Selected(), n = (int)g_doc.Nodes().size();
             for (int k = 1; g_loaded && k <= n; k++) {
                 int i = (s + k) % n;
-                if (g_doc.Get(i).kind != NK_VBA) continue;
+                if (g_doc.Get(i).kind != NK_VBA && g_doc.Get(i).kind != NK_XLM && g_doc.Get(i).kind != NK_ASM) continue;
                 // locate tree item by walking (small trees): use TVM_GETNEXTITEM traversal
                 std::vector<HTREEITEM> stack; stack.push_back(TreeView_GetRoot(g_tree));
                 while (!stack.empty()) {
@@ -1197,11 +1521,12 @@ int RunGui(HINSTANCE hi, const wchar_t* file) {
     HDC sdc = GetDC(nullptr);
     int dpi = GetDeviceCaps(sdc, LOGPIXELSY);
     ReleaseDC(nullptr, sdc);
-    HWND h = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"OleViewer", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+    HWND h = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, L"OleViewer " OLEVIEW_VERSION, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                              MulDiv(1200, dpi, 96), MulDiv(760, dpi, 96), nullptr, BuildMenu(), hi, nullptr);
     STARTUPINFOW si = { sizeof(si) };
     GetStartupInfoW(&si);
     ShowMainWindow(h, (si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : SW_SHOWNORMAL);
+    if (!(file && *file)) ShowWelcome();
     UpdateWindow(h);                               // paint the empty UI first ...
     if (file && *file) {                           // ... then parse the document from the message loop
         g_pendingFile = file;

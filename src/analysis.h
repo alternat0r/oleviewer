@@ -2,6 +2,7 @@
 #pragma once
 #include "doc.h"
 #include "graph.h"
+#include "deobf.h"
 
 struct VbaProc {
     int module = -1;                    // document node id of the module (NK_VBA)
@@ -29,6 +30,11 @@ struct Analysis {
     std::wstring md5, sha1, sha256;
     int streams = 0, storages = 0, parts = 0, macros = 0, objects = 0;
     std::vector<int> modules;           // NK_VBA node ids
+    int remoteSources = 0;              // parts that load something from a server or share when the document opens
+    std::set<int> suspicious;           // document nodes that hold a URL or suspicious code (drawn red and bold in the tree)
+    struct ExtRef { std::wstring kind, target, where; bool remote = false; int node = -1; };
+    std::vector<ExtRef> extRefs;        // TargetMode=External relationships in OOXML parts
+    std::vector<int> xlmSheets;         // NK_XLM node ids (Excel 4.0 macro sheets)
     std::vector<VbaProc> procs;
     std::vector<Finding> findings;
     std::vector<Ioc> iocs;
@@ -36,6 +42,7 @@ struct Analysis {
     int score = 0;                      // 0..100
     std::wstring verdict;               // Clean / Low / Suspicious / Malicious-looking
     Graph oleFlow, macroFlow;
+    Deobf deobf;                        // decoded commands, line notes, junk, readable names
 };
 
 void Analyze(const Document& doc, Analysis& a);

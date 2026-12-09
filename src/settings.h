@@ -15,6 +15,9 @@ struct Settings {
     int  fontPt       = 10;
     int  defaultMode  = 0;        // ViewHint
     bool explainVba   = true;     // append plain-English explanations to macro lines
+    bool hideJunk     = false;    // hide macro lines the de-obfuscator found to do nothing
+    bool wrapLines    = true;     // wrap long lines in the viewer instead of scrolling sideways
+    bool readableNames = false;   // show random-looking macro names as Func01, var001, ...
     // Window state (only used when rememberPos)
     int  x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = 0, h = 0, split = 0;
     bool maximized = false;

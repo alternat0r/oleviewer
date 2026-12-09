@@ -6,6 +6,7 @@
 #include "graphview.h"
 #include "cli.h"
 #include "zip.h"
+#include "shellcode.h"
 #include <cstdio>
 #include <cstdarg>
 
@@ -47,6 +48,17 @@ static std::vector<int> TreeOrder(const Document& d) {
     std::vector<int> order, st(d.Get(0).children.rbegin(), d.Get(0).children.rend());
     while (!st.empty()) { int i = st.back(); st.pop_back(); order.push_back(i); st.insert(st.end(), d.Get(i).children.rbegin(), d.Get(i).children.rend()); }
     return order;
+}
+
+// Long decoded layers are shortened in PDF/DOCX (the text and JSON reports keep everything).
+static std::wstring Clip(const std::wstring& s, size_t max) {
+    if (s.size() <= max) return s;
+    return s.substr(0, max) + L" ... (" + std::to_wstring(s.size() - max) + L" more characters; see the text or JSON report)";
+}
+static std::wstring ChainTitle(const Document& d, const DecodedChain& c, size_t k) {
+    std::wstring s = L"Command " + std::to_wstring(k) + L": " + c.sink + L" in " + c.proc + L" (" + d.Get(c.module).name + L" line " + std::to_wstring(c.line) + L")";
+    if (c.pieces > 1) s += L", built from " + std::to_wstring(c.pieces) + L" pieces";
+    return s;
 }
 
 static std::vector<std::wstring> SourceLines(const std::wstring& t) {
@@ -124,6 +136,10 @@ static std::wstring BuildText(const Document& d, const Analysis& a, const Report
     H(L"Indicators of compromise (" + std::to_wstring(a.iocs.size()) + L")");
     if (a.iocs.empty()) s += L"  none\n";
     for (auto& i : a.iocs) { swprintf(b, 256, L"  %-5s ", i.type.c_str()); s += b + i.value + L"    (" + i.location + L")\n"; }
+    if (!a.deobf.chains.empty() || !a.deobf.strings.empty()) {
+        H(a.deobf.chains.empty() ? L"Decoded strings" : L"Decoded commands (" + std::to_wstring(a.deobf.chains.size()) + L")");
+        s += DecodedText(a.deobf, d);
+    }
 
     H(L"Structure");
     for (int id : TreeOrder(d)) {
@@ -138,6 +154,18 @@ static std::wstring BuildText(const Document& d, const Analysis& a, const Report
     H(L"Macro flow");
     s += GraphToText(a.macroFlow);
 
+    for (auto& xp : d.Exploits()) {
+        H(L"Exploit code: " + RelPath(d.Get(xp->asmNode)));
+        for (auto& st : xp->run.steps) s += L"  - " + st + L"\n";
+        s += L"  Emulation ended: " + xp->run.stop + L"\n";
+        if (o.includeSource) s += L"\n" + d.Get(xp->asmNode).text;
+    }
+    for (int m : a.xlmSheets) {
+        const Node& n = d.Get(m);
+        H(L"Excel 4.0 macro sheet: " + RelPath(n));
+        s += L"  " + n.info + L"\n";
+        if (o.includeSource) { int ln = 1; for (auto& l : SourceLines(n.text)) { swprintf(b, 256, L"%5d | ", ln++); s += b + l + L"\n"; } }
+    }
     for (int m : a.modules) {
         const Node& n = d.Get(m);
         H(L"VBA module: " + RelPath(n));
@@ -206,7 +234,23 @@ static std::string BuildJson(const Document& d, const Analysis& a, const ReportO
     s += "\n  ],\n  \"iocs\": [";
     for (size_t i = 0; i < a.iocs.size(); i++)
         s += std::string(i ? "," : "") + "\n    {\"type\": " + J(a.iocs[i].type) + ", \"value\": " + J(a.iocs[i].value) + ", \"location\": " + J(a.iocs[i].location) + "}";
-    s += "\n  ],\n  \"nodes\": [";
+    s += "\n  ],\n  \"decoded\": [";
+    for (size_t i = 0; i < a.deobf.chains.size(); i++) {
+        const DecodedChain& c = a.deobf.chains[i];
+        s += std::string(i ? "," : "") + "\n    {\"sink\": " + J(c.sink) + ", \"module\": " + J(d.Get(c.module).name) + ", \"line\": " + std::to_string(c.line) +
+             ", \"procedure\": " + J(c.proc) + ", \"pieces\": " + std::to_string(c.pieces) + ", \"layers\": [";
+        for (size_t k = 0; k < c.layers.size(); k++)
+            s += std::string(k ? ", " : "") + "{\"title\": " + J(c.layers[k].title) + ", \"text\": " + J(c.layers[k].text) + "}";
+        s += "]}";
+    }
+    s += "\n  ],\n  \"decoded_strings\": [";
+    for (size_t i = 0; i < a.deobf.strings.size(); i++) {
+        const DecodedString& x = a.deobf.strings[i];
+        s += std::string(i ? "," : "") + "\n    {\"module\": " + J(d.Get(x.module).name) + ", \"line\": " + std::to_string(x.line) + ", \"value\": " + J(x.value) + "}";
+    }
+    s += "\n  ],\n  \"junk_lines\": " + std::to_string(a.deobf.junkLines) + ",\n  \"random_names\": " + std::to_string(a.deobf.randomNames) +
+         ",\n  \"names\": " + std::to_string(a.deobf.names);
+    s += ",\n  \"nodes\": [";
     bool first = true;
     for (int id : TreeOrder(d)) {
         const Node& n = d.Get(id);
@@ -214,6 +258,27 @@ static std::string BuildJson(const Document& d, const Analysis& a, const ReportO
              ", \"size\": " + (n.hasData ? std::to_string(n.data.size()) : "null") + ", \"sha256\": " + (n.hasData ? J(NodeSha(a, id)) : "null") +
              ", \"info\": " + J(n.info) + "}";
         first = false;
+    }
+    s += "\n  ],\n  \"exploits\": [";
+    for (size_t k = 0; k < d.Exploits().size(); k++) {
+        const ExploitInfo& X = *d.Exploits()[k];
+        s += std::string(k ? "," : "") + "\n    {\"path\": " + J(RelPath(d.Get(X.asmNode))) + ", \"cve\": " + J(X.eq.cve) +
+             ", \"font_name_length\": " + std::to_string(X.eq.nameLen);
+        if (X.eq.hasRet) { char r[32]; sprintf_s(r, "\"0x%08X\"", X.eq.ret); s += std::string(", \"return_address\": ") + r; }
+        s += ", \"decrypted_bytes\": " + std::to_string(X.run.decrypted) + ", \"jumps\": " + std::to_string(X.run.jumps) + ", \"steps\": [";
+        for (size_t i = 0; i < X.run.steps.size(); i++) s += (i ? ", " : "") + J(X.run.steps[i]);
+        s += "], \"strings\": [";
+        for (size_t i = 0; i < X.run.strings.size(); i++) s += (i ? ", " : "") + J(X.run.strings[i]);
+        s += "], \"stop\": " + J(X.run.stop);
+        if (o.includeSource) s += ", \"listing\": " + J(d.Get(X.asmNode).text);
+        s += "}";
+    }
+    s += "\n  ],\n  \"excel4_macro_sheets\": [";
+    for (size_t k = 0; k < a.xlmSheets.size(); k++) {
+        const Node& n = d.Get(a.xlmSheets[k]);
+        s += std::string(k ? "," : "") + "\n    {\"sheet\": " + J(n.name) + ", \"path\": " + J(RelPath(n)) + ", \"info\": " + J(n.info);
+        if (o.includeSource) s += ", \"source\": " + J(n.text);
+        s += "}";
     }
     s += "\n  ],\n  \"macros\": [";
     for (size_t k = 0; k < a.modules.size(); k++) {
@@ -401,6 +466,18 @@ static std::string BuildDocx(const Document& d, const Analysis& a, const ReportO
         for (auto& i : a.iocs) rows.push_back({ i.type, i.value, i.location });
         x.Table(rows, { 900, 5600, 2800 }, true);
     }
+    if (!a.deobf.chains.empty()) {
+        x.P(L"Decoded commands (" + std::to_wstring(a.deobf.chains.size()) + L")", "Heading1");
+        x.P(L"Decoded without running anything: string expressions were evaluated and each hidden layer peeled off.");
+        size_t k = 0;
+        for (auto& c : a.deobf.chains) {
+            x.P(ChainTitle(d, c, ++k), "Heading2");
+            for (size_t i = 0; i < c.layers.size(); i++) {
+                x.P(L"Layer " + std::to_wstring(i + 1) + L": " + c.layers[i].title);
+                x.Code(SourceLines(Clip(c.layers[i].text, 4000)));
+            }
+        }
+    }
     if (o.includeDiagrams) {
         for (const Graph* g : { &a.oleFlow, &a.macroFlow }) {
             x.P(g->title, "Heading1");
@@ -418,6 +495,17 @@ static std::string BuildDocx(const Document& d, const Analysis& a, const ReportO
             rows.push_back({ std::wstring(2 * Depth(d, id), L' ') + n.name, Document::KindName(n.kind), n.hasData ? Num(n.data.size()) : L"-", NodeSha(a, id) });
         }
         x.Table(rows, { 3600, 900, 1000, 3800 }, true);
+    }
+    for (auto& xp : d.Exploits()) {
+        x.P(L"Exploit code: " + RelPath(d.Get(xp->asmNode)), "Heading2");
+        for (auto& st : xp->run.steps) x.P(L"\x2022 " + st);
+        x.P(L"Emulation ended: " + xp->run.stop);
+        if (o.includeSource) x.Code(SourceLines(d.Get(xp->asmNode).text));
+    }
+    for (int m : a.xlmSheets) {
+        x.P(L"Excel 4.0 macro sheet: " + RelPath(d.Get(m)), "Heading2");
+        x.P(d.Get(m).info);
+        if (o.includeSource) x.Code(SourceLines(d.Get(m).text));
     }
     for (int m : a.modules) {
         x.P(L"VBA module: " + RelPath(d.Get(m)), "Heading2");
@@ -683,6 +771,18 @@ static std::string BuildPdf(const Document& d, const Analysis& a, const ReportOp
     p.H1(L"Indicators of compromise (" + std::to_wstring(a.iocs.size()) + L")");
     if (a.iocs.empty()) p.Para(L"None.");
     for (auto& i : a.iocs) p.Para(i.type + L"   " + i.value + L"   (" + i.location + L")", 8.5f, false, 0x222222, 0, true);
+    if (!a.deobf.chains.empty()) {
+        p.H1(L"Decoded commands (" + std::to_wstring(a.deobf.chains.size()) + L")");
+        p.Para(L"Decoded without running anything: string expressions were evaluated and each hidden layer peeled off.", 8.5f, false, 0x5A6270);
+        size_t k = 0;
+        for (auto& c : a.deobf.chains) {
+            p.H2(ChainTitle(d, c, ++k));
+            for (size_t i = 0; i < c.layers.size(); i++) {
+                p.Para(L"Layer " + std::to_wstring(i + 1) + L": " + c.layers[i].title, 8.5f, true, 0x1E5AAA);
+                p.Para(Clip(c.layers[i].text, 4000), 7, false, 0x1F2328, 0, true);
+            }
+        }
+    }
 
     if (o.includeDiagrams) {
         if (a.oleFlow.nodes.empty()) { p.H1(L"OLE flow"); p.Para(L"Nothing to show."); } else p.Diagram(a.oleFlow, L"OLE flow");
@@ -696,6 +796,21 @@ static std::string BuildPdf(const Document& d, const Analysis& a, const ReportOp
         wchar_t b[64]; swprintf(b, 64, L" %-8s %10s ", Document::KindName(n.kind).c_str(), n.hasData ? Num(n.data.size()).c_str() : L"-");
         std::wstring sha = NodeSha(a, id);
         p.Para(s + b + (sha.size() > 16 ? sha.substr(0, 16) + L"..." : sha), 7, false, 0x222222, 0, true);
+    }
+    for (auto& xp : d.Exploits()) {
+        p.H2(L"Exploit code: " + RelPath(d.Get(xp->asmNode)));
+        for (auto& st : xp->run.steps) p.Para(L"- " + st, 8.5f, false, 0x333333, 8);
+        p.Para(L"Emulation ended: " + xp->run.stop, 8.5f, false, 0x333333, 8);
+        if (o.includeSource) { p.y += 4; for (auto& l : SourceLines(d.Get(xp->asmNode).text)) p.Para(l, 7, false, 0x1F2328, 0, true); }
+    }
+    for (int m : a.xlmSheets) {
+        p.H2(L"Excel 4.0 macro sheet: " + RelPath(d.Get(m)));
+        p.Para(d.Get(m).info, 8.5f, false, 0x333333, 8);
+        if (o.includeSource) {
+            p.y += 4;
+            int ln = 1;
+            for (auto& l : SourceLines(d.Get(m).text)) { wchar_t b[16]; swprintf(b, 16, L"%4d  ", ln++); p.Para(b + l, 7, false, 0x1F2328, 0, true); }
+        }
     }
     for (int m : a.modules) {
         p.H2(L"VBA module: " + RelPath(d.Get(m)));
