@@ -35,6 +35,13 @@ void Settings::Load() {
     explainVba   = GetInt(S, L"ExplainMacros", explainVba, ini) != 0;
     hideJunk     = GetInt(S, L"HideJunkLines", hideJunk, ini) != 0;
     readableNames = GetInt(S, L"ReadableNames", readableNames, ini) != 0;
+    recent.clear();
+    for (int i = 0; i < 10; i++) {
+        wchar_t key[16], b[MAX_PATH * 2];
+        wsprintfW(key, L"File%d", i);
+        GetPrivateProfileStringW(L"Recent", key, L"", b, MAX_PATH * 2, ini.c_str());
+        if (*b) recent.push_back(b);
+    }
     if (fontPt < 6 || fontPt > 36) fontPt = 10;
     if (defaultMode < 0 || defaultMode > 5) defaultMode = 0;
     if (rememberPos) {
@@ -62,6 +69,11 @@ void Settings::Save() const {
     PutInt(S, L"ExplainMacros", explainVba, ini);
     PutInt(S, L"HideJunkLines", hideJunk, ini);
     PutInt(S, L"ReadableNames", readableNames, ini);
+    for (int i = 0; i < 10; i++) {
+        wchar_t key[16];
+        wsprintfW(key, L"File%d", i);
+        WritePrivateProfileStringW(L"Recent", key, i < (int)recent.size() ? recent[i].c_str() : nullptr, ini.c_str());
+    }
     if (rememberPos && w > 0 && h > 0) {
         PutInt(W, L"X", x, ini); PutInt(W, L"Y", y, ini);
         PutInt(W, L"Width", w, ini); PutInt(W, L"Height", h, ini);

@@ -39,7 +39,9 @@ static HFONT g_editFont;
 static HBRUSH g_editBrush;
 static WNDPROC g_editOrigProc;
 #define WM_APP_TREELEFT (WM_APP + 9)
-static void ShowWelcome();
+static void ShowWelcome(int page = 0);
+static void BuildStartTree();
+static int NodeImage(const Node& n);
 static int g_editing = -1;            // node being edited, -1 = not editing
 static Document g_doc;
 static bool g_loaded = false;
@@ -51,6 +53,8 @@ static WNDPROC g_findOrigProc;
 
 static const LPARAM kDecodedItem = 0x7FFFFFF0;     // tree item "Decoded commands" (not a document node)
 static HTREEITEM g_decodedItem;
+// start page items (shown in the tree while no document is open); lParam values are negative
+static const LPARAM kStartOpen = -10, kStartTips = -20, kStartFiles = -21, kStartRecent0 = -100;   // recent file i = kStartRecent0 - i
 
 static LPARAM SelectedParam() {
     HTREEITEM it = TreeView_GetSelection(g_tree);
@@ -160,7 +164,17 @@ static void ShowNode() {
         return;
     }
     int id = Selected();
-    if (!g_loaded) { ShowWelcome(); return; }
+    if (!g_loaded) {
+        LPARAM p = SelectedParam();
+        if (p == kStartTips) ShowWelcome(1);
+        else if (p == kStartFiles) ShowWelcome(2);
+        else if (p <= kStartRecent0) {
+            size_t i = (size_t)(kStartRecent0 - p);
+            ShowWelcome(0);
+            if (i < g_set.recent.size()) SetStatus(0, g_set.recent[i] + L"  (double-click to open, Delete to remove from the list)");
+        } else ShowWelcome(0);
+        return;
+    }
     if (id < 0) { CodeView_SetSource(g_view, nullptr, false); return; }
     const Node& n = g_doc.Get(id);
     ViewHint m = g_mode == VH_AUTO ? Document::Detect(n) : g_mode;
@@ -197,17 +211,20 @@ static void ShowNode() {
 static void OpenFile(const std::wstring& f, bool confirm = true);
 static void AddDecodedItem();
 
-static void ShowWelcome() {
-    static const wchar_t* kText =
+static void ShowWelcome(int page) {
+    static const wchar_t* kHome =
         L"== OleViewer " OLEVIEW_VERSION L"\n"
         L"Static viewer and analyzer for Office / OLE / RTF / OOXML files. Nothing you open is ever executed.\n"
         L"\n"
         L"== Getting started\n"
-        L"  - Drag a file onto this window, or press Ctrl+O.\n"
+        L"  - Drag a file onto this window, or double-click \"Open a file...\" (Ctrl+O) in the tree.\n"
+        L"  - Double-click a recent file in the tree to open it again.\n"
         L"  - Select an item in the tree to see its code. Items with a URL or suspicious code are red and bold.\n"
         L"  - The status bar on the right shows the verdict once a file is loaded.\n"
         L"\n"
-        L"== Tips\n"
+        L"Open \"Tips and shortcuts\" or \"Supported files\" under Help in the tree for more.\n";
+    static const wchar_t* kTips =
+        L"== Tips and shortcuts\n"
         L"  - Ctrl+7 / Ctrl+8: OLE flow and macro flow diagrams. Click a box to jump to its code.\n"
         L"  - Ctrl+9: Decoded commands - obfuscated strings and scripts decoded without running them.\n"
         L"  - Ctrl+M: explain macro lines; Ctrl+J: hide junk lines; Ctrl+N: readable names.\n"
@@ -216,12 +233,102 @@ static void ShowWelcome() {
         L"  - Ctrl+S: extract the selected item; Ctrl+E: extract everything; Ctrl+R: export a report.\n"
         L"  - F2: edit a macro in memory; F12: save the document with the edited macros.\n"
         L"  - Ctrl++ / Ctrl+- / Ctrl+0: zoom.\n"
+        L"  - Ctrl+L: wrap long lines. Right-click the tree for Expand all / Collapse all.\n"
         L"  - Esc: exit the program (it asks first).\n"
+        L"\n"
+        L"== Colors in the tree\n"
+        L"  - Red and bold: the item holds a URL or suspicious code.\n"
+        L"  - Red: macro code.  Orange: embedded object or file.  Blue: folder / storage.\n"
         L"\n"
         L"== Command line\n"
         L"  oleviewer.com report|list|info|dump|vba|extract|flow|deobfuscate <file>\n";
-    CodeView_SetSource(g_view, CreateDecodedSource(kText), false);
+    static const wchar_t* kFiles =
+        L"== Supported files\n"
+        L"  - Old Office files: .doc, .xls, .ppt (and their templates)\n"
+        L"  - New Office files: .docx, .docm, .xlsx, .xlsm, .pptx, .pptm (and their templates)\n"
+        L"  - .rtf files with embedded objects\n"
+        L"  - Outlook .msg files\n"
+        L"  - Raw vbaProject.bin and other OLE (compound) files\n"
+        L"\n"
+        L"The file type is detected from the content, so a wrong extension (for example an RTF or\n"
+        L"a ZIP renamed to .doc) is handled correctly.\n";
+    CodeView_SetSource(g_view, CreateDecodedSource(page == 1 ? kTips : page == 2 ? kFiles : kHome), false);
     SetStatus(2, L"");
+}
+
+static void BuildStartTree() {
+    g_decodedItem = nullptr;
+    SendMessageW(g_tree, WM_SETREDRAW, FALSE, 0);
+    TreeView_DeleteAllItems(g_tree);
+    Node folder, file;
+    folder.kind = NK_STORAGE; file.kind = NK_ROOT;
+    auto add = [&](HTREEITEM parent, const std::wstring& text, LPARAM param, int img) {
+        TVINSERTSTRUCTW is = {};
+        is.hParent = parent; is.hInsertAfter = TVI_LAST;
+        is.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+        is.item.iImage = is.item.iSelectedImage = img;
+        is.item.pszText = (LPWSTR)text.c_str();
+        is.item.lParam = param;
+        return TreeView_InsertItem(g_tree, &is);
+    };
+    HTREEITEM first = add(TVI_ROOT, L"Open a file...  (Ctrl+O, or drop a file here)", kStartOpen, NodeImage(file));
+    HTREEITEM rec = add(TVI_ROOT, L"Recent files", -1, NodeImage(folder));
+    if (g_set.recent.empty()) add(rec, L"(none yet)", -1, NodeImage(Node()));
+    for (size_t i = 0; i < g_set.recent.size(); i++) {
+        const std::wstring& p = g_set.recent[i];
+        size_t sl = p.find_last_of(L"\\/");
+        std::wstring name = sl == std::wstring::npos ? p : p.substr(sl + 1);
+        if (name.size() > 36) name = name.substr(0, 16) + L"..." + name.substr(name.size() - 17);
+        add(rec, name, kStartRecent0 - (LPARAM)i, NodeImage(file));
+    }
+    HTREEITEM help = add(TVI_ROOT, L"Help", -1, NodeImage(folder));
+    add(help, L"Tips and shortcuts", kStartTips, NodeImage(Node()));
+    add(help, L"Supported files", kStartFiles, NodeImage(Node()));
+    TreeView_Expand(g_tree, rec, TVE_EXPAND);
+    TreeView_Expand(g_tree, help, TVE_EXPAND);
+    SendMessageW(g_tree, WM_SETREDRAW, TRUE, 0);
+    TreeView_SelectItem(g_tree, first);
+    PostMessageW(g_main, WM_APP_TREELEFT, 0, 0);
+}
+
+static void AddRecent(const std::wstring& f) {
+    wchar_t full[MAX_PATH * 2];
+    DWORD n = GetFullPathNameW(f.c_str(), MAX_PATH * 2, full, nullptr);
+    std::wstring p = n && n < MAX_PATH * 2 ? std::wstring(full) : f;
+    auto& r = g_set.recent;
+    for (size_t i = 0; i < r.size();) if (!_wcsicmp(r[i].c_str(), p.c_str())) r.erase(r.begin() + i); else i++;
+    r.insert(r.begin(), p);
+    if (r.size() > 10) r.resize(10);
+    g_set.Save();
+}
+
+// Double-click / Enter on a start-page item.
+static void ActivateStartItem() {
+    LPARAM p = SelectedParam();
+    if (p == kStartOpen) { PostMessageW(g_main, WM_COMMAND, IDM_OPEN, 0); return; }
+    if (p <= kStartRecent0) {
+        size_t i = (size_t)(kStartRecent0 - p);
+        if (i >= g_set.recent.size()) return;
+        std::wstring f = g_set.recent[i];
+        if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            g_set.recent.erase(g_set.recent.begin() + i);
+            g_set.Save();
+            BuildStartTree();
+            SetStatus(0, L"File not found, removed from the list: " + f);
+            return;
+        }
+        OpenFile(f);
+    }
+}
+
+static void RemoveStartRecent() {
+    LPARAM p = SelectedParam();
+    if (p > kStartRecent0) return;
+    size_t i = (size_t)(kStartRecent0 - p);
+    if (i >= g_set.recent.size()) return;
+    g_set.recent.erase(g_set.recent.begin() + i);
+    g_set.Save();
+    BuildStartTree();
 }
 
 static void UpdateTitle() {
@@ -531,6 +638,7 @@ static void OpenFile(const std::wstring& f, bool confirm) {
     CodeView_SetSource(g_view, nullptr, false);       // drop references into the old document first
     g_doc = std::move(d);
     g_loaded = true;
+    AddRecent(f);
     g_an = Analysis();
     BuildTree();
     PostMessageW(g_main, WM_APP_TREELEFT, 0, 0);
@@ -598,6 +706,7 @@ static void CloseDocument() {
     SetWindowTextW(g_main, L"OleViewer " OLEVIEW_VERSION);
     for (int i = 0; i < 4; i++) SetStatus(i, L"");
     SetStatus(0, L"Document closed");
+    BuildStartTree();
     ShowWelcome();
     CheckMode();
 }
@@ -1346,6 +1455,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (nh->code == TVN_SELCHANGEDW) { if (((NMTREEVIEWW*)l)->action != TVC_UNKNOWN) ExitFlow(); ShowNode(); PostMessageW(h, WM_APP_TREELEFT, 0, 0); }
             else if (nh->code == TVN_ITEMEXPANDEDW) PostMessageW(h, WM_APP_TREELEFT, 0, 0);
             else if (nh->code == NM_CUSTOMDRAW) return TreeCustomDraw((NMTVCUSTOMDRAW*)l);
+            else if (nh->code == NM_DBLCLK && !g_loaded) ActivateStartItem();
+            else if (nh->code == TVN_KEYDOWN && !g_loaded) {
+                WORD vk = ((NMTVKEYDOWN*)l)->wVKey;
+                if (vk == VK_RETURN) ActivateStartItem(); else if (vk == VK_DELETE) RemoveStartRecent();
+            }
         }
         return 0;
     }
@@ -1526,7 +1640,7 @@ int RunGui(HINSTANCE hi, const wchar_t* file) {
     STARTUPINFOW si = { sizeof(si) };
     GetStartupInfoW(&si);
     ShowMainWindow(h, (si.dwFlags & STARTF_USESHOWWINDOW) ? si.wShowWindow : SW_SHOWNORMAL);
-    if (!(file && *file)) ShowWelcome();
+    if (!(file && *file)) { BuildStartTree(); ShowWelcome(); }
     UpdateWindow(h);                               // paint the empty UI first ...
     if (file && *file) {                           // ... then parse the document from the message loop
         g_pendingFile = file;

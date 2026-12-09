@@ -2,6 +2,7 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <vector>
 
 struct Settings {
     // Performance
@@ -21,6 +22,7 @@ struct Settings {
     // Window state (only used when rememberPos)
     int  x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = 0, h = 0, split = 0;
     bool maximized = false;
+    std::vector<std::wstring> recent;   // recently opened files, newest first (max 10)
 
     void Load();
     void Save() const;

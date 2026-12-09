@@ -19,6 +19,7 @@ It is one small program. No installation is needed: download it and run it.
 - **Risk verdict** with a list of findings and indicators (URLs, IPs, files).
 - **Flow diagrams** of the document structure and of what the macros do, with zoom.
 - **Extract** any part or everything, **edit macros** into a new file, and **export a report** (PDF, DOCX, text, JSON).
+- **Start page** with recent files, so you can reopen a sample with a double-click.
 - **Command line version** for scripts and batch work.
 
 OleViewer never runs the macros it shows. It only reads the file.
