@@ -1,0 +1,99 @@
+#include <winres.h>
+#include <commctrl.h>
+#include "..\\src\\resource.h"
+#include "..\\src\\appinfo.h"
+
+#ifndef OLEVIEW_CONSOLE
+IDI_APP            ICON "app.ico"
+IDI_NODE_STORAGE   ICON "node_storage.ico"
+IDI_NODE_ZIPFOLDER ICON "node_zipfolder.ico"
+IDI_NODE_STREAM    ICON "node_stream.ico"
+IDI_NODE_PART      ICON "node_part.ico"
+IDI_NODE_NESTED    ICON "node_nested.ico"
+IDI_NODE_PAYLOAD   ICON "node_payload.ico"
+IDI_NODE_VBA       ICON "node_vba.ico"
+IDI_NODE_OBJECT    ICON "node_object.ico"
+
+IDD_ABOUT DIALOGEX 0, 0, 286, 172
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "About"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_ABOUT_ICON, "Static", SS_ICON | 0x40 /*SS_REALSIZECONTROL*/, 14, 14, 32, 32
+    LTEXT           "", IDC_ABOUT_TITLE, 58, 10, 214, 20
+    LTEXT           "", IDC_ABOUT_VERSION, 58, 31, 214, 10
+    LTEXT           "", IDC_ABOUT_DESC, 58, 48, 214, 18
+    LTEXT           "", IDC_ABOUT_FORMATS, 58, 70, 214, 20
+    CONTROL         "", IDC_ABOUT_LINK, "SysLink", WS_TABSTOP | LWS_TRANSPARENT, 58, 98, 214, 10
+    LTEXT           "", IDC_ABOUT_INFO, 58, 114, 214, 10
+    PUSHBUTTON      "&Command line...", IDC_ABOUT_CLI, 8, 150, 72, 15
+    DEFPUSHBUTTON   "OK", IDOK, 222, 150, 56, 15
+END
+
+IDD_SETTINGS DIALOGEX 0, 0, 272, 206
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Settings"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    GROUPBOX        "Performance", -1, 7, 5, 258, 62
+    AUTOCHECKBOX    "Disable window animations (window opens instantly)", IDC_SET_NOWINANIM, 15, 18, 244, 11
+    AUTOCHECKBOX    "Disable tree animations (fading expand buttons, auto-scrolling)", IDC_SET_NOTREEANIM, 15, 33, 244, 11
+    AUTOCHECKBOX    "Expand the tree automatically when a document opens", IDC_SET_AUTOEXPAND, 15, 48, 244, 11
+    GROUPBOX        "Window", -1, 7, 71, 258, 47
+    AUTOCHECKBOX    "Drag the window from any empty area (Alt+drag over tree / viewer)", IDC_SET_DRAG, 15, 84, 244, 11
+    AUTOCHECKBOX    "Remember window position, size and splitter", IDC_SET_REMEMBER, 15, 99, 244, 11
+    GROUPBOX        "Viewer", -1, 7, 122, 258, 54
+    LTEXT           "Font size (pt):", -1, 15, 138, 52, 10
+    EDITTEXT        IDC_SET_FONT, 68, 136, 32, 13, ES_NUMBER | ES_AUTOHSCROLL
+    CONTROL         "", IDC_SET_FONTSPIN, "msctls_updown32", UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS, 100, 136, 10, 13
+    LTEXT           "Default view:", -1, 126, 138, 48, 10
+    COMBOBOX        IDC_SET_MODE, 176, 136, 82, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", IDC_SET_PATH, 15, 158, 244, 10, 0xC000 /*SS_PATHELLIPSIS*/
+    PUSHBUTTON      "&Defaults", IDC_SET_DEFAULTS, 7, 185, 56, 15
+    DEFPUSHBUTTON   "OK", IDOK, 153, 185, 54, 15
+    PUSHBUTTON      "Cancel", IDCANCEL, 211, 185, 54, 15
+END
+
+IDD_DISCLAIMER DIALOGEX 0, 0, 316, 236
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "OleViewer - Disclaimer"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_DISC_ICON, "Static", SS_ICON | 0x40 /*SS_REALSIZECONTROL*/, 12, 10, 24, 24
+    LTEXT           "", IDC_DISC_HEAD, 44, 9, 262, 26
+    EDITTEXT        IDC_DISC_TEXT, 12, 40, 292, 160, ES_MULTILINE | ES_READONLY | WS_VSCROLL | NOT WS_BORDER
+    LTEXT           "", IDC_DISC_NOTE, 12, 214, 170, 16
+    DEFPUSHBUTTON   "&I agree", IDOK, 190, 214, 56, 15
+    PUSHBUTTON      "E&xit", IDCANCEL, 250, 214, 56, 15
+END
+#endif
+
+1 RT_MANIFEST "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION VER_MAJOR,VER_MINOR,0,0
+ PRODUCTVERSION VER_MAJOR,VER_MINOR,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", APP_GITHUB_URL
+            VALUE "FileDescription", APP_DESCRIPTION
+            VALUE "FileVersion", VER_STR
+            VALUE "InternalName", "oleviewer"
+            VALUE "OriginalFilename", "oleviewer.exe"
+            VALUE "ProductName", APP_NAME
+            VALUE "ProductVersion", VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

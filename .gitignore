@@ -1,0 +1,35 @@
+# Build output
+bin/
+obj/
+dist/
+x64/
+x86/
+ARM64/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.tlog
+*.log
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.ipch
+
+# Python
+__pycache__/
+*.pyc
+
+# Local files, not part of the project
+release.bat
+notes.txt
+samples/
+*.ini
